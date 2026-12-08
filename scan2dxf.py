@@ -190,12 +190,18 @@ def clean_components(sk, SC, minlen_mm=120, minbox_mm=20):
         info.append((i, L, box, keep[i]))
     return keep[lab], info
 
-def run(path, out, ruler_mm=100.0, dpi=None):
+def run(path, out, ruler_mm=100.0, dpi=None, fallback_dpi=None):
     g = load(path); H, W = g.shape
-    a, b = find_crosses(g)
-    d = float(np.hypot(*(b - a))); SC = d / ruler_mm
-    ang = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
-    print('crosses', a.round(2), b.round(2), 'dist %.2f px -> %.4f px/mm (%.1f dpi) ruler angle %.3f' % (d, SC, SC * 25.4, ang))
+    scale_source = 'crosses'
+    try:
+        a, b = find_crosses(g)
+        d = float(np.hypot(*(b - a))); SC = d / ruler_mm
+        ang = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+        print('crosses', a.round(2), b.round(2), 'dist %.2f px -> %.4f px/mm (%.1f dpi) ruler angle %.3f' % (d, SC, SC * 25.4, ang))
+    except SystemExit:
+        if fallback_dpi is None: raise
+        a = b = None; ang = 0.0; SC = float(fallback_dpi) / 25.4; scale_source = 'dpi'
+        print('cross marks not found -> DPI fallback: %.1f dpi -> %.4f px/mm' % (fallback_dpi, SC))
     box = sheet_box(g); print('sheet box px', box)
     m = line_mask(g, box, SC)
     sk = skeletonize(m)
@@ -218,7 +224,7 @@ def run(path, out, ruler_mm=100.0, dpi=None):
             sk[ys_, xs_] = True; rec += 1
     print('recovered strong short pieces:', rec)
     print('skeleton px', int(sk.sum()), 'components kept', sum(1 for i in info if i[3]), 'dropped', sum(1 for i in info if not i[3]))
-    ys = np.nonzero(sk)[0]; Y0 = max(int(ys.min()) - 20, 0); Y1 = min(int(ys.max()) + 20, H)
+    ys = np.nonzero(sk)[0]; Y0 = 0 if a is None else max(int(ys.min()) - 20, 0); Y1 = min(int(ys.max()) + 20, H)
     sk = sk[Y0:Y1].copy(); Hh, Ww = sk.shape
     # --- spurs
     def nbrs(s, x, y):
@@ -504,7 +510,7 @@ def run(path, out, ruler_mm=100.0, dpi=None):
     print('faces', len(faces))
     for f in faces: print('  face %d area %.0f mm2 bbox %s' % (f['id'], f['area'], f['bbox']))
     gaps = list(gaps) + [dict(p0=p0_, p1=p1_, mm=mm_) for (p0_, p1_, mm_) in FILL]
-    pickle.dump(dict(SC=SC, a=a, b=b, ang=ang, Y0=Y0, bridged=bridged, sk_orig=sk_orig, lab=lab, faces=faces, gaps=gaps, shape=g.shape), open(out + '/A.pkl', 'wb'))
+    pickle.dump(dict(SC=SC, a=a, b=b, ang=ang, Y0=Y0, bridged=bridged, sk_orig=sk_orig, lab=lab, faces=faces, gaps=gaps, shape=g.shape, scale_source=scale_source), open(out + '/A.pkl', 'wb'))
     # overlay
     f3 = 5; sm = cv2.cvtColor(cv2.resize(g[Y0:Y1], (Ww // f3, Hh // f3), interpolation=cv2.INTER_AREA), cv2.COLOR_GRAY2BGR)
     rng = np.random.RandomState(1)
@@ -568,8 +574,17 @@ def inner_edge_offset(g, pxc, SC, X0, M, minL_mm=12.0):
 
 def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
     A = pickle.load(open(out + '/A.pkl', 'rb'))
-    SC = A['SC']; X0 = np.array(A['a']); lab = A['lab']; Y0 = A['Y0']; faces0 = A['faces']
+    SC = A['SC']; lab = A['lab']; Y0 = A['Y0']; faces0 = A['faces']
     g = imread_u(img, cv2.IMREAD_GRAYSCALE)
+    no_crosses = A.get('a') is None or A.get('b') is None
+    if no_crosses:
+        # no reference marks: anchor at the bottom-left of the scan so mm coordinates stay positive
+        H = g.shape[0] if g is not None else int(A['shape'][0])
+        X0 = np.array([0.0, float(H)], dtype=float)
+    else:
+        X0 = np.array(A['a'])
+    if A.get('scale_source') == 'dpi':
+        say('scale source: DPI fallback (%.1f dpi, no cross marks)' % (SC * 25.4))
     # ---------- pixel contours ----------
     pxc = {}
     for f in faces0:
@@ -1618,8 +1633,9 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
         a, b = R(t[1]), R(t[2])
         if np.hypot(*(a - b)) < 0.05: b = a + [0.05, 0]
         ents.append(('TABS', np.array([a, b]), False))
-    for cc in (to_mm(A['a'])[0], to_mm(A['b'])[0]):
-        ents += [('REF', R(np.array([cc + [-2.5, 0], cc + [2.5, 0]])), False), ('REF', R(np.array([cc + [0, -2.5], cc + [0, 2.5]])), False)]
+    if not no_crosses:
+        for cc in (to_mm(A['a'])[0], to_mm(A['b'])[0]):
+            ents += [('REF', R(np.array([cc + [-2.5, 0], cc + [2.5, 0]])), False), ('REF', R(np.array([cc + [0, -2.5], cc + [0, 2.5]])), False)]
     dxf(out + '/' + prefix + '.dxf', [('CUT', 7), ('HOLES', 3), ('TABS', 1), ('REF', 5)], ents)
     say('DXF written: %d closed CUT contours, %d holes, %d tabs' % (len(faces), len(holes), len(tabs)))
     # ---------- verification vs. skeleton ----------
@@ -1680,11 +1696,17 @@ def find_crosses_any(g):
     p, q = sorted([best[1], best[2]], key=lambda v: (v[0], v[1]))
     return [refine_cross(g, *p), refine_cross(g, *q)]
 
-def silhouette_A(path, out, ruler_mm=100.0):
+def silhouette_A(path, out, ruler_mm=100.0, fallback_dpi=None):
     im = imread_u(path, cv2.IMREAD_COLOR); g = load(path)
-    a, b = find_crosses_any(g); d = float(np.hypot(*(b - a))); SC = d / ruler_mm
-    ang = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
-    print('crosses', a.round(2), b.round(2), 'dist %.2f px -> %.4f px/mm (%.1f dpi) ruler angle %.3f' % (d, SC, SC * 25.4, ang))
+    scale_source = 'crosses'
+    try:
+        a, b = find_crosses_any(g); d = float(np.hypot(*(b - a))); SC = d / ruler_mm
+        ang = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+        print('crosses', a.round(2), b.round(2), 'dist %.2f px -> %.4f px/mm (%.1f dpi) ruler angle %.3f' % (d, SC, SC * 25.4, ang))
+    except SystemExit:
+        if fallback_dpi is None: raise
+        a = b = None; ang = 0.0; SC = float(fallback_dpi) / 25.4; scale_source = 'dpi'
+        print('cross marks not found -> DPI fallback: %.1f dpi -> %.4f px/mm' % (fallback_dpi, SC))
     hsv = cv2.cvtColor(im, cv2.COLOR_BGR2HSV); sat = cv2.GaussianBlur(hsv[..., 1], (0, 0), 1.5).astype(np.float32)
     coloured = np.percentile(sat[::4, ::4], 99) > 60
     gf = g.astype(np.float32)
@@ -1730,11 +1752,11 @@ def silhouette_A(path, out, ruler_mm=100.0):
     print('faces', len(faces))
     lab_ = lab.copy(); lab_[lab == 0] = 0
     edge = (cv2.morphologyEx((lab > 0).astype(np.uint8), cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0)
-    pickle.dump(dict(SC=SC, a=a, b=b, ang=ang, Y0=0, bridged=edge, sk_orig=edge, lab=lab, faces=faces, gaps=[], shape=g.shape, mode='silhouette'), open(out + '/A.pkl', 'wb'))
+    pickle.dump(dict(SC=SC, a=a, b=b, ang=ang, Y0=0, bridged=edge, sk_orig=edge, lab=lab, faces=faces, gaps=[], shape=g.shape, mode='silhouette', scale_source=scale_source), open(out + '/A.pkl', 'wb'))
 
 
 def convert(scan, outdir, name=None, ruler_mm=100.0, kerf=0.0, t_lo=None, t_hi=None, overlay=True, debug=False, mode='auto',
-            sx=1.0, sy=1.0):
+            sx=1.0, sy=1.0, fallback_dpi=None):
     """scan image -> outdir/NAME.dxf (+ NAME_overlay.png). Returns the DXF path."""
     global rep, LAST_MODE
     for axis, val in (('sx', sx), ('sy', sy)):
@@ -1743,6 +1765,14 @@ def convert(scan, outdir, name=None, ruler_mm=100.0, kerf=0.0, t_lo=None, t_hi=N
         if not (math.isfinite(v) and v > 0): raise ValueError('%s must be a positive finite number, got %r' % (axis, val))
         if axis == 'sx': sx = v
         else: sy = v
+    if fallback_dpi is not None:
+        try: fd = float(fallback_dpi)
+        except (TypeError, ValueError): raise ValueError('fallback_dpi must be a positive finite number, got %r' % (fallback_dpi,))
+        if not (math.isfinite(fd) and fd > 0): raise ValueError('fallback_dpi must be a positive finite number, got %r' % (fallback_dpi,))
+        fallback_dpi = fd
+    def stage_a(fn):
+        # keep the legacy 3-argument call when the fallback is off, so existing hooks stay compatible
+        return fn(scan, work, ruler_mm) if fallback_dpi is None else fn(scan, work, ruler_mm, fallback_dpi=fallback_dpi)
     prev_t_lo = os.environ.get('T_LO')
     prev_t_hi = os.environ.get('T_HI')
     rep = []
@@ -1758,7 +1788,7 @@ def convert(scan, outdir, name=None, ruler_mm=100.0, kerf=0.0, t_lo=None, t_hi=N
         if mode == 'auto':
             lines_err = None; mode_ = None
             try:
-                run(scan, work, ruler_mm); mode_ = 'lines'
+                stage_a(run); mode_ = 'lines'
                 # a real template has at least one large part; wood texture / shadows give only tiny specks (all < ~110 mm2)
                 with open(work + '/A.pkl', 'rb') as f_:
                     big_ = max([f_['area'] for f_ in pickle.load(f_)['faces']] or [0.0])
@@ -1767,13 +1797,13 @@ def convert(scan, outdir, name=None, ruler_mm=100.0, kerf=0.0, t_lo=None, t_hi=N
                 lines_err = str(e_)
             if lines_err is not None:
                 print('line mode failed (%s) -> trying silhouette mode' % lines_err)
-                try: silhouette_A(scan, work, ruler_mm); mode_ = 'silhouette'
+                try: stage_a(silhouette_A); mode_ = 'silhouette'
                 except SystemExit:
                     if mode_ != 'lines': raise      # lines mode did not work either: report the error
         else:
             mode_ = mode
-            if mode_ == 'lines': run(scan, work, ruler_mm)
-            if mode_ == 'silhouette': silhouette_A(scan, work, ruler_mm)
+            if mode_ == 'lines': stage_a(run)
+            if mode_ == 'silhouette': stage_a(silhouette_A)
         LAST_MODE = mode_
         try:
             main(scan, work, name, kerf, SX=sx, SY=sy)
@@ -1804,5 +1834,6 @@ if __name__ == '__main__':
     ap.add_argument('--kerf', type=float, default=0.0, help='extra inward offset of the contour, mm')
     ap.add_argument('--t-lo', type=int); ap.add_argument('--t-hi', type=int)
     ap.add_argument('--mode', choices=['auto', 'lines', 'silhouette'], default='auto', help='lines = burnt outlines in a template; silhouette = parts already pushed out'); ap.add_argument('--no-overlay', action='store_true'); ap.add_argument('--debug', action='store_true')
+    ap.add_argument('--fallback-dpi', type=float, default=None, help='use this DPI when the reference crosses are missing (opt-in)')
     a = ap.parse_args()
-    print('DXF:', convert(a.scan, a.outdir, a.name, a.ruler_mm, a.kerf, a.t_lo, a.t_hi, not a.no_overlay, a.debug, a.mode))
+    print('DXF:', convert(a.scan, a.outdir, a.name, a.ruler_mm, a.kerf, a.t_lo, a.t_hi, not a.no_overlay, a.debug, a.mode, fallback_dpi=a.fallback_dpi))
