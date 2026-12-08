@@ -91,6 +91,23 @@ def resolve_scan_axes(scanner_sx, scanner_sy, rot_deg=0):
     return scanner_sx, scanner_sy
 
 
+def calibrate_from_segments(p1x, p2x, real_x, p1y, p2y, real_y, cur_sx=1.0, cur_sy=1.0, rot_deg=0):
+    """Калибровка X/Y по двум кликам и двум размерам со штангенциркуля. -> (fx, fy, new_sx, new_sy).
+
+    p1x/p2x - две точки на ширине детали (по X), p1y/p2y - на высоте (по Y).
+    fx/fy - поправка открытого чертежа, new_sx/new_sy - накопленный профиль сканера.
+    """
+    import scan2dxf_fix as FX
+    dxf_x = abs(float(p2x[0]) - float(p1x[0]))
+    dxf_y = abs(float(p2y[1]) - float(p1y[1]))
+    if dxf_x < 1.0:
+        raise FX.FixError('Точки по X стоят слишком близко друг к другу (%.2f мм на чертеже). Кликните по разным краям детали.' % dxf_x)
+    if dxf_y < 1.0:
+        raise FX.FixError('Точки по Y стоят слишком близко друг к другу (%.2f мм на чертеже). Кликните по разным краям детали.' % dxf_y)
+    new_sx, new_sy = FX.compute_scanner_scales(dxf_x, real_x, dxf_y, real_y, cur_sx=cur_sx, cur_sy=cur_sy, rot_deg=rot_deg)
+    return float(real_x) / dxf_x, float(real_y) / dxf_y, new_sx, new_sy
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # проверка скана до запуска
 # ----------------------------------------------------------------------------------------------------------------
@@ -458,6 +475,10 @@ def run_gui(initial_files=()):
     def refresh_cal():
         cal_var.set('Калибровка сканера: X=%.4f  Y=%.4f' % (st.get('scanner_sx', 1.0), st.get('scanner_sy', 1.0)))
 
+    def on_calibration_saved(sx, sy):
+        st['scanner_sx'] = sx; st['scanner_sy'] = sy
+        refresh_cal()
+
     def reset_cal():
         st['scanner_sx'] = 1.0; st['scanner_sy'] = 1.0
         save_settings(st); refresh_cal()
@@ -580,7 +601,7 @@ def run_gui(initial_files=()):
         if r is None: return
         if not r.get('dxf') or not r.get('s2d'):
             messagebox.showinfo('Скан → DXF', 'Для этого результата нет данных для правки. Преобразуйте скан заново.'); return
-        open_editor(root, r)
+        open_editor(root, r, on_calibration_saved=on_calibration_saved)
 
     btn_fix.configure(command=edit_current)
 
@@ -655,7 +676,7 @@ def run_gui(initial_files=()):
 # ----------------------------------------------------------------------------------------------------------------
 # окно правки контура
 # ----------------------------------------------------------------------------------------------------------------
-def open_editor(master, result):
+def open_editor(master, result, on_calibration_saved=None):
     import tkinter as tk
     from tkinter import ttk, messagebox, simpledialog
     import cv2
@@ -679,7 +700,7 @@ def open_editor(master, result):
 
     win = tk.Toplevel(master); win.title('Правка контура: ' + result['name']); win.geometry('1120x800')
     st = dict(flags=[], cur=None, cx=0.0, cy=0.0, z=2.0, w=900, h=640, pending=None, photo=None, moved=False, press=None, drag=None,
-              dirty=bool(saved_ops and fx.ops), job=None, pv=None, await_face=None, measure=False, mm_marks=[])
+              dirty=bool(saved_ops and fx.ops), job=None, pv=None, await_face=None, measure=False, mm_marks=[], calib=None)
     MODES = {'Автоматически': 'auto', 'Прямая': 'line', 'Угол': 'corner', 'Дуга или кривая': 'arc'}
     mode_var = tk.StringVar(value='Автоматически'); two_var = tk.BooleanVar(value=False); now_var = tk.BooleanVar(value=False)
     msg = tk.StringVar(value=''); flag_var = tk.StringVar(value='')
@@ -701,6 +722,7 @@ def open_editor(master, result):
     ttk.Label(g2, textvariable=flag_var, foreground='#555').pack(anchor='w', pady=(4, 0))
     g3 = ttk.LabelFrame(bar, text=' Файл и проверка ', padding=6); g3.pack(side='left')
     ttk.Button(g3, text='Проверить размер…', command=lambda: start_measure()).pack(anchor='w')
+    ttk.Button(g3, text='Калибр. X/Y', command=lambda: start_calibration()).pack(anchor='w', pady=(4, 0))
     ttk.Button(g3, text='Сохранить  (Ctrl+S)', command=lambda: do_save()).pack(anchor='w', pady=(4, 0))
     ttk.Button(bar, text='Показать всё  (F)', command=lambda: fit_view()).pack(side='right', anchor='n')
     hint = ttk.Label(win, textvariable=msg, padding=(10, 6), wraplength=1080, font=('', 11)); hint.pack(fill='x')
@@ -756,6 +778,7 @@ def open_editor(master, result):
 
     def cancel():
         if st['measure']: st['measure'] = False; st['mm_marks'] = []
+        st['calib'] = None
         st['pending'] = None; st['pv'] = None; st['await_face'] = None; say(HELLO); redraw()
 
     def next_flag():
@@ -795,7 +818,7 @@ def open_editor(master, result):
         return v if 1.0 <= v <= 2000.0 else None
 
     def start_measure():
-        st['measure'] = True; st['pending'] = None; st['pv'] = None; st['mm_marks'] = []
+        st['measure'] = True; st['calib'] = None; st['pending'] = None; st['pv'] = None; st['mm_marks'] = []
         say('Проверка размера: кликните на двух краях, между которыми вы мерили штангенциркулем (например, на противоположных сторонах детали). Esc: выйти.'); redraw()
 
     def do_measure(a, b):
@@ -816,6 +839,53 @@ def open_editor(master, result):
             fx.scale(f); st['dirty'] = True; refresh_flags(); st['mm_marks'] = []; say('Масштаб подогнан: теперь этот размер %.2f мм (с точностью шага сетки 0.05 мм).' % val)
         else:
             say(note)
+
+    def ask_real_mm(text):
+        while True:
+            t = simpledialog.askstring('Калибровка X/Y', text, parent=win)
+            if t is None: return None
+            v = parse_mm(t)
+            if v is not None and v > 0: return v
+            messagebox.showerror('Калибровка X/Y', 'Введите размер в миллиметрах положительным числом, например 148,5.', parent=win)
+
+    def start_calibration():
+        st['measure'] = False; st['mm_marks'] = []
+        st['pending'] = None; st['pv'] = None; st['await_face'] = None
+        st['calib'] = dict(step='x', p1=None, seg_x=None)
+        say('Калибровка X/Y (1/2): кликните 2 точки ширины (по X)'); redraw()
+
+    def do_calibration_click(p):
+        c = st['calib']
+        if c['p1'] is None:
+            c['p1'] = p; st['pending'] = p
+            say('Калибровка X/Y (%s): теперь кликните вторую точку.' % ('1/2' if c['step'] == 'x' else '2/2')); redraw(); return
+        a, c['p1'] = c['p1'], None; st['pending'] = None
+        if c['step'] == 'x':
+            d = abs(p[0] - a[0])
+            real = ask_real_mm('По чертежу ширина (X): %.2f мм.\nСколько показал штангенциркуль, мм?' % d)
+            if real is None: st['calib'] = None; say('Калибровка отменена.'); redraw(); return
+            c['seg_x'] = (a, p, real); c['step'] = 'y'
+            say('Калибровка X/Y (2/2): кликните 2 точки высоты (по Y)'); redraw(); return
+        d = abs(p[1] - a[1])
+        real = ask_real_mm('По чертежу высота (Y): %.2f мм.\nСколько показал штангенциркуль, мм?' % d)
+        if real is None: st['calib'] = None; say('Калибровка отменена.'); redraw(); return
+        st['calib'] = None
+        p1x, p2x, rx = c['seg_x']; p1y, p2y, ry = a, p, real
+        prof = load_settings()
+        try:
+            fxv, fyv, nsx, nsy = calibrate_from_segments(
+                p1x, p2x, rx, p1y, p2y, ry, cur_sx=prof.get('scanner_sx', 1.0), cur_sy=prof.get('scanner_sy', 1.0),
+                rot_deg=int(result.get('rot_deg') or 0))
+            fx.scale(fxv, fyv)
+        except FX.FixError as e:
+            messagebox.showerror('Калибровка X/Y', str(e), parent=win); say(str(e), True); redraw(); return
+        st['dirty'] = True; st['pv'] = None; refresh_flags()
+        say('Калибровка применена: X×%.4f, Y×%.4f. Сохраните чертёж (Ctrl+S).' % (fxv, fyv)); redraw()
+        if messagebox.askyesno('Калибровка X/Y', 'Применить X=%.4f  Y=%.4f ко всем следующим сканам?' % (nsx, nsy), parent=win):
+            prof['scanner_sx'] = nsx; prof['scanner_sy'] = nsy
+            save_settings(prof)
+            if on_calibration_saved: on_calibration_saved(nsx, nsy)
+            say('Калибровка сканера сохранена: X=%.4f  Y=%.4f.' % (nsx, nsy))
 
     def to_mm(ev): return fx.view_to_mm(ev.x, ev.y, st['cx'], st['cy'], st['z'], st['w'], st['h'])
 
@@ -842,7 +912,8 @@ def open_editor(master, result):
         if st['moved']: return
         p = to_mm(ev)
         try:
-            if st['measure']:
+            if st['calib'] is not None: do_calibration_click(p)
+            elif st['measure']:
                 if st['pending'] is None: st['pending'] = p; st['mm_marks'] = []; say('Теперь кликните на втором крае.')
                 else: a, st['pending'] = st['pending'], None; do_measure(a, p)
             elif st['await_face'] is not None:
@@ -896,7 +967,7 @@ def open_editor(master, result):
     try: win.focus_set()
     except Exception: pass
     return dict(fx=fx, st=st, handlers=dict(next_flag=next_flag, press=on_press, release=on_release, motion=on_motion, wheel=on_wheel, save=do_save, undo=do_undo, fit=fit_view,
-                                            apply=apply_preview, cancel=cancel, measure=start_measure, mode_var=mode_var, two_var=two_var, now_var=now_var, key=on_key))
+                                            apply=apply_preview, cancel=cancel, measure=start_measure, calibration=start_calibration, mode_var=mode_var, two_var=two_var, now_var=now_var, key=on_key))
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
