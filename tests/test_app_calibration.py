@@ -65,6 +65,22 @@ def test_resolve_scan_axes(rot, exp):
     assert scan2dxf_app.resolve_scan_axes(1.02, 0.98, rot) == pytest.approx(exp)
 
 
+@pytest.mark.parametrize('text, exp', [
+    ('148,9', 148.9),
+    ('148.9', 148.9),
+    (' 99,5 мм', 99.5),
+    ('100', 100.0),
+    ('-5', -5.0),
+    ('1 000', None),
+    ('', None),
+    ('abc', None),
+    ('nan', None),
+    ('inf', None),
+])
+def test_parse_mm_accepts_decimal_comma(text, exp):
+    assert scan2dxf_app.parse_mm(text) == exp
+
+
 @pytest.fixture
 def fake_convert(monkeypatch):
     calls = []

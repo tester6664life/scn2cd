@@ -73,6 +73,14 @@ def parse_ruler(text):
     return v if 20.0 <= v <= 1000.0 else None
 
 
+def parse_mm(text):
+    """'148,9', ' 148.9 мм' -> float; None, если это не число или не конечное значение."""
+    t = str(text).strip().lower().replace('мм', '').replace('mm', '').replace(',', '.').strip()
+    try: v = float(t)
+    except ValueError: return None
+    return v if math.isfinite(v) else None
+
+
 def resolve_scan_axes(scanner_sx, scanner_sy, rot_deg=0):
     """Поправки сканера по осям с учётом поворота листа. -> (sx, sy).
 
@@ -451,7 +459,7 @@ def run_gui(initial_files=()):
         import scan2dxf_fix as FX
         win = tk.Toplevel(root)
         win.title('Калибровка сканера X/Y'); win.transient(root)
-        win.update_idletasks(); win.wait_visibility(); win.grab_set()
+        win.update_idletasks(); win.wait_visibility(); win.grab_set(); win.resizable(False, False)
         frm = ttk.Frame(win, padding=12); frm.pack(fill='both', expand=True)
         ttk.Label(frm, wraplength=440, justify='left', foreground='#333', text=(
             'Отсканируйте деталь и преобразуйте её. Затем измерьте штангенциркулем один горизонтальный (X) '
@@ -467,12 +475,8 @@ def run_gui(initial_files=()):
             vars_[key] = tk.StringVar()
             ttk.Entry(row, textvariable=vars_[key], width=12).pack(side='left')
 
-        def num(text):
-            try: return float(str(text).strip().replace(',', '.'))
-            except ValueError: return None
-
         def apply_cal():
-            vals = {k: num(v.get()) for k, v in vars_.items()}
+            vals = {k: parse_mm(v.get()) for k, v in vars_.items()}
             if any(v is None for v in vals.values()):
                 messagebox.showerror('Калибровка сканера', 'Введите все четыре размера числами в миллиметрах, например 100 или 99,5.', parent=win); return
             try:
