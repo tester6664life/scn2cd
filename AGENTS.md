@@ -1,0 +1,13 @@
+# AGENTS.md
+
+Скан -> DXF: turns a 600 dpi scan of a laser-cut plywood part into a millimetre-accurate R12 DXF
+plus an overlay PNG. `scan2dxf.py` is the engine, `scan2dxf_fix.py` the GUI-free contour editor core,
+`scan2dxf_app.py` the tkinter window. Users run it on Windows via `Запуск.bat`.
+
+Rules for future sessions:
+
+- Never push to `main`. Work on a branch and open a Pull Request.
+- Do not break the Windows flow: `Установка.bat`, `Запуск.bat` and `ИНСТРУКЦИЯ.txt` stay valid and in Russian.
+- Keep core logic importable without tkinter or a display, so it stays testable on headless Linux.
+- New behaviour goes into the core modules and is covered by a test in `tests/`.
+- Before finishing run `ruff check .` and `pytest`; both must pass.
