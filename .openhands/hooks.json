@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "terminal|Bash|execute_bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".openhands/hooks/block_dangerous.sh",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".openhands/hooks/quality_gate.sh",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}
