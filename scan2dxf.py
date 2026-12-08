@@ -1730,9 +1730,16 @@ def silhouette_A(path, out, ruler_mm=100.0):
     pickle.dump(dict(SC=SC, a=a, b=b, ang=ang, Y0=0, bridged=edge, sk_orig=edge, lab=lab, faces=faces, gaps=[], shape=g.shape, mode='silhouette'), open(out + '/A.pkl', 'wb'))
 
 
-def convert(scan, outdir, name=None, ruler_mm=100.0, kerf=0.0, t_lo=None, t_hi=None, overlay=True, debug=False, mode='auto'):
+def convert(scan, outdir, name=None, ruler_mm=100.0, kerf=0.0, t_lo=None, t_hi=None, overlay=True, debug=False, mode='auto',
+            sx=1.0, sy=1.0):
     """scan image -> outdir/NAME.dxf (+ NAME_overlay.png). Returns the DXF path."""
     global rep, LAST_MODE
+    for axis, val in (('sx', sx), ('sy', sy)):
+        try: v = float(val)
+        except (TypeError, ValueError): raise ValueError('%s must be a positive number, got %r' % (axis, val))
+        if not (math.isfinite(v) and v > 0): raise ValueError('%s must be a positive finite number, got %r' % (axis, val))
+        if axis == 'sx': sx = v
+        else: sy = v
     rep = []
     if t_lo is not None: os.environ['T_LO'] = str(t_lo)
     if t_hi is not None: os.environ['T_HI'] = str(t_hi)
@@ -1760,7 +1767,7 @@ def convert(scan, outdir, name=None, ruler_mm=100.0, kerf=0.0, t_lo=None, t_hi=N
             if mode_ == 'lines': run(scan, work, ruler_mm)
             if mode_ == 'silhouette': silhouette_A(scan, work, ruler_mm)
         LAST_MODE = mode_
-        main(scan, work, name, kerf)
+        main(scan, work, name, kerf, SX=sx, SY=sy)
         shutil.copy(os.path.join(work, name + '.dxf'), os.path.join(outdir, name + '.dxf'))
         if overlay: shutil.copy(os.path.join(work, name + '_overlay.png'), os.path.join(outdir, name + '_overlay.png'))
         shutil.copy(os.path.join(work, name + '_report.txt'), os.path.join(outdir, name + '_report.txt'))

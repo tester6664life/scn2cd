@@ -75,7 +75,7 @@ def write_dxf(path, prefix, ents):
         for q in e['pts']: o += ['0', 'VERTEX', '8', e['layer'], '10', '%.3f' % q[0], '20', '%.3f' % q[1], '30', '0.0']
         o += ['0', 'SEQEND', '8', e['layer']]
     o += ['0', 'ENDSEC', '0', 'EOF']
-    with open(path, 'w') as f: f.write('\n'.join(o) + '\n')
+    with open(path, 'w', encoding='utf-8') as f: f.write('\n'.join(o) + '\n')
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -120,17 +120,48 @@ def is_simple(P):
 def rnd(P): return np.round(np.asarray(P, float) / STEP) * STEP
 
 
+def _op_factors(op):
+    """(fx, fy) из записи масштаба: новый формат {'fx','fy'}, старый {'f': f} или {'f': [fx, fy]}."""
+    if 'fx' in op: fx = float(op['fx']); return fx, float(op.get('fy', fx))
+    f = op.get('f', 1.0)
+    if isinstance(f, (list, tuple)): return float(f[0]), float(f[-1])
+    return float(f), float(f)
+
+
+def compute_scanner_scales(dxf_x, real_x, dxf_y, real_y, cur_sx=1.0, cur_sy=1.0, rot_deg=0):
+    """Масштабы сканера по двум контрольным размерам. -> (scanner_sx, scanner_sy).
+
+    dxf_x/real_x - размер по X на чертеже и по штангенциркулю; dxf_y/real_y - то же по Y.
+    cur_sx/cur_sy - уже накопленные поправки (масштаб в .s2d); rot_deg - поворот скана.
+    При повороте на 90/270 градусов физические оси сканера меняются местами.
+    """
+    vals = dict(dxf_x=dxf_x, real_x=real_x, dxf_y=dxf_y, real_y=real_y, cur_sx=cur_sx, cur_sy=cur_sy, rot_deg=rot_deg)
+    for name, val in vals.items():
+        try: v = float(val)
+        except (TypeError, ValueError): raise FixError('Некорректное значение %s: %r.' % (name, val))
+        if not math.isfinite(v): raise FixError('Некорректное значение %s: %r.' % (name, val))
+        if name != 'rot_deg' and v <= 0: raise FixError('Значение %s должно быть больше нуля.' % name)
+        vals[name] = v
+    fx = vals['real_x'] / vals['dxf_x']; fy = vals['real_y'] / vals['dxf_y']
+    if vals['rot_deg'] % 180 == 90: fx, fy = fy, fx
+    sx = vals['cur_sx'] * fx; sy = vals['cur_sy'] * fy
+    for name, s in (('sx', sx), ('sy', sy)):
+        if not (0.5 <= s <= 2.0):
+            raise FixError('Поправка масштаба по %s = %.3f вне допустимого диапазона 0.5..2.0. Проверьте введённые размеры.' % (name, s))
+    return sx, sy
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # сессия правки
 # ----------------------------------------------------------------------------------------------------------------
 class Fixer:
     def __init__(self, dxf_path, s2d_path):
         self.prefix, self.ents = read_dxf(dxf_path)
-        z = np.load(s2d_path)
-        self.SC = float(z['SC']); self.M = np.array(z['M'], float); self.X0 = np.array(z['X0'], float)
-        self.OFF = float(z['OFF']); self.SX = float(z['SX']); self.SY = float(z['SY'])
-        self.bg = np.array(z['bg'])
-        self.contours = {int(i): np.array(z['c%d' % int(i)], float) for i in z['ids']}
+        with np.load(s2d_path) as z:
+            self.SC = float(z['SC']); self.M = np.array(z['M'], float); self.X0 = np.array(z['X0'], float)
+            self.OFF = float(z['OFF']); self.SX = float(z['SX']); self.SY = float(z['SY'])
+            self.bg = np.array(z['bg'])
+            self.contours = {int(i): np.array(z['c%d' % int(i)], float) for i in z['ids']}
         self.cut = [k for k, e in enumerate(self.ents) if e['layer'] == 'CUT' and len(e['pts']) >= 3]
         self.face_of = {}
         for k in self.cut: self.face_of[k] = self._match(self.ents[k]['pts'])
@@ -577,14 +608,19 @@ class Fixer:
                 n1 = np.array([-u1[1], u1[0]]); return abs(float((b - a) @ n1)), a, b, 'расстояние между параллельными краями'
         return float(np.hypot(*(b - a))), a, b, 'расстояние между точками'
 
-    def scale(self, f):
-        """умножить весь чертёж на f (подгонка масштаба по контрольному размеру); данные скана подгоняются так, чтобы всё осталось на месте"""
-        if not (0.9 < f < 1.1): raise FixError('Поправка %.3f слишком велика (допустимо от 0.9 до 1.1). Проверьте введённый размер.' % f)
+    def scale(self, fx, fy=None):
+        """умножить чертёж по осям на fx/fy (подгонка масштаба по контрольному размеру); данные скана подгоняются так, чтобы всё осталось на месте"""
+        if fy is None: fy = fx
+        fx = float(fx); fy = float(fy)
+        for axis, f in (('X', fx), ('Y', fy)):
+            if not (math.isfinite(f) and 0.9 < f < 1.1):
+                raise FixError('Поправка по %s %.3f слишком велика (допустимо от 0.9 до 1.1). Проверьте введённый размер.' % (axis, f))
         old = [e['pts'].copy() for e in self.ents]
-        for e in self.ents: e['pts'] = rnd(e['pts'] * f)
-        for fid in self.contours: self.contours[fid] = self.contours[fid] * f
-        self.SX *= f; self.SY *= f; self.OFF *= f; self._trees = {}
-        self.undo_stack.append((-1, old, dict(type='scale', f=float(f)))); self.ops.append(dict(type='scale', f=float(f)))
+        for e in self.ents: e['pts'] = rnd(e['pts'] * np.array([fx, fy]))
+        for fid in self.contours: self.contours[fid] = self.contours[fid] * np.array([fx, fy])
+        self.SX *= fx; self.SY *= fy; self.OFF *= 0.5 * (fx + fy); self._trees = {}
+        op = dict(type='scale', fx=fx, fy=fy)
+        self.undo_stack.append((-1, old, op)); self.ops.append(op)
 
     # ---- места, где контур вероятно неверен ----
     def suspects(self, edge_tol=EDGE_SUSPECT, corner_tol=CORNER_SUSPECT, limit=40):
@@ -635,10 +671,10 @@ class Fixer:
         if not self.undo_stack: return False
         k, old, op = self.undo_stack.pop(); self.ops.pop()
         if k == -1:                                   # откат масштаба
-            f = op['f']
+            fx, fy = _op_factors(op)
             for e, pts in zip(self.ents, old): e['pts'] = pts
-            for fid in self.contours: self.contours[fid] = self.contours[fid] / f
-            self.SX /= f; self.SY /= f; self.OFF /= f; self._trees = {}
+            for fid in self.contours: self.contours[fid] = self.contours[fid] / np.array([fx, fy])
+            self.SX /= fx; self.SY /= fy; self.OFF /= 0.5 * (fx + fy); self._trees = {}
         else:
             self.ents[k]['pts'] = old
         return True
@@ -651,7 +687,7 @@ class Fixer:
                 if op['type'] == 'line': self.fix_line(op['p1'], op['p2'])
                 elif op['type'] == 'corner': self.fix_corner(op['p'])
                 elif op['type'] == 'arc': self.fix_arc(op['p1'], op.get('p2'))
-                elif op['type'] == 'scale': self.scale(op['f'])
+                elif op['type'] == 'scale': self.scale(*_op_factors(op))
                 ok += 1
             except FixError:
                 bad += 1
