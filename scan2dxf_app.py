@@ -1,0 +1,818 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Скан -> DXF: простое окно для scan2dxf.py.
+
+Запуск: двойной щелчок по «Запуск.bat» (Windows) либо  python scan2dxf_app.py [скан1.png скан2.png ...]
+Файлы можно перетащить на «Запуск.bat»: они сразу появятся в списке.
+
+Логика (проверка скана, понятные ошибки, «светофор») не зависит от tkinter и проверяется отдельно.
+"""
+import os, sys, re, json, io, traceback, threading, queue, contextlib, subprocess, base64, tempfile, shutil
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+if APP_DIR not in sys.path: sys.path.insert(0, APP_DIR)
+
+SETTINGS_FILE = os.path.join(os.path.expanduser('~'), '.scan2dxf_settings.json')
+IMG_EXT = ('.png', '.tif', '.tiff', '.jpg', '.jpeg', '.bmp')
+STD_DPI = (150, 200, 300, 400, 600, 1200)
+
+MODES = [
+    ('auto', 'Автоматически (рекомендуется)'),
+    ('lines', 'Шаблон: деталь обведена выжженной линией'),
+    ('silhouette', 'Детали выдавлены из шаблона (лучше на тёмном фоне)'),
+]
+
+GREEN, YELLOW, RED = 'green', 'yellow', 'red'
+LEVEL_RANK = {GREEN: 0, YELLOW: 1, RED: 2}
+LEVEL_BG = {GREEN: '#d8f3d8', YELLOW: '#fff1bf', RED: '#f8d0d0'}
+LEVEL_TITLE = {GREEN: 'Готово', YELLOW: 'Готово, но проверьте глазами', RED: 'Не получилось'}
+
+
+def _engine():
+    import scan2dxf as S
+    return S
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# настройки
+# ----------------------------------------------------------------------------------------------------------------
+def load_settings():
+    d = {'ruler_mm': '100', 'mode': 'auto', 'outdir': '', 'last_dir': ''}
+    try:
+        with open(SETTINGS_FILE, encoding='utf-8') as f: d.update(json.load(f))
+    except Exception:
+        pass
+    return d
+
+
+def save_settings(d):
+    try:
+        with open(SETTINGS_FILE, 'w', encoding='utf-8') as f: json.dump(d, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def parse_ruler(text):
+    """'100', '99,9', ' 100.0 мм' -> float; None, если это не число или оно нелепое."""
+    t = str(text).strip().lower().replace('мм', '').replace('mm', '').replace(',', '.').strip()
+    try: v = float(t)
+    except ValueError: return None
+    return v if 20.0 <= v <= 1000.0 else None
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# проверка скана до запуска
+# ----------------------------------------------------------------------------------------------------------------
+def check_scan(path, ruler_mm, skip_dpi=False):
+    """Возвращает список (уровень, текст). Уровень YELLOW = предупреждение, RED = дальше идти нельзя."""
+    import numpy as np, cv2
+    S = _engine()
+    msgs = []
+    ext = os.path.splitext(path)[1].lower()
+    if not os.path.isfile(path):
+        return [(RED, 'Файл не найден.')]
+    if ext not in IMG_EXT:
+        return [(RED, 'Этот тип файла не подходит (%s). Нужен PNG или TIFF.' % (ext or 'без расширения'))]
+    g = S.imread_u(path, cv2.IMREAD_GRAYSCALE)
+    if g is None:
+        return [(RED, 'Не удалось открыть файл как изображение. Он повреждён или это не скан.')]
+    if len(np.unique(g[::7, ::7])) <= 4:
+        msgs.append((YELLOW, 'Скан сохранён как 1-битный «чёрно-белый»: край получится зубчатым и менее точным. '
+                             'Сканируйте в режиме «Оттенки серого» или «Цвет».'))
+    if ext in ('.jpg', '.jpeg'):
+        msgs.append((YELLOW, 'JPEG слегка искажает край. Лучше сохранять скан в PNG или TIFF.'))
+    # масштаб по перекрестиям: ловит неверно введённое расстояние между ними и низкое разрешение
+    pts = None
+    for finder in (S.find_crosses, S.find_crosses_any):
+        try: pts = finder(g); break
+        except (SystemExit, Exception): pts = None
+    if pts is not None and not skip_dpi:
+        d = float(np.hypot(*(np.asarray(pts[1]) - np.asarray(pts[0]))))
+        dpi = d / ruler_mm * 25.4
+        near = min(STD_DPI, key=lambda s: abs(s - dpi))
+        dist600 = d * 25.4 / 600.0
+        if abs(near - dpi) / near > 0.06:
+            msgs.append((YELLOW, 'Расстояние между перекрестиями по скану соответствует примерно %d dpi, а это необычное значение. '
+                                 'Проверьте число в поле «Расстояние между перекрестиями»: если скан сделан на 600 dpi, '
+                                 'то по картинке там около %.0f мм. Неверное число даст неверные размеры всей детали.' % (dpi, dist600)))
+        elif near < 500:
+            msgs.append((YELLOW, 'По введённому расстоянию между перекрестиями выходит около %d dpi. Либо скан сделан с низким разрешением '
+                                 '(нужно 600 dpi), либо в поле введено неверное число: при 600 dpi там около %.0f мм. '
+                                 'Неверное число даст неверные размеры всей детали.' % (near, dist600)))
+    return msgs
+
+
+def _cross_dist(g, which):
+    """расстояние между перекрестиями в пикселях: which='top' (кресты в верхней полосе, как в шаблонах) или 'any' (где угодно), либо None"""
+    import numpy as np
+    S = _engine()
+    try:
+        a, b = (S.find_crosses if which == 'top' else S.find_crosses_any)(g)
+        return float(np.hypot(*(np.asarray(b) - np.asarray(a))))
+    except (SystemExit, Exception):
+        return None
+
+
+def prep_scan(path, ruler_mm, tmpdir):
+    """Движок настроен на скан 600 dpi с перекрестиями в верхней полосе листа. Если лист лежал повёрнутым или разрешение другое
+    (300, 400, 1200 dpi), подбираем поворот и масштаб, при которых расстояние между перекрестиями выходит как у 600 dpi, и кладём
+    исправленную копию во временную папку. Обычный скан не трогаем: возвращается тот же путь. -> (путь, [пояснения])"""
+    import numpy as np, cv2
+    S = _engine()
+    g = S.imread_u(path, cv2.IMREAD_GRAYSCALE)
+    if g is None: return path, []
+    exp = ruler_mm * 600.0 / 25.4
+    ok = lambda d: d is not None and abs(d / exp - 1) < 0.04
+    if ok(_cross_dist(g, 'top')): return path, []
+    rots = [(None, 0), (cv2.ROTATE_90_CLOCKWISE, 90), (cv2.ROTATE_180, 180), (cv2.ROTATE_90_COUNTERCLOCKWISE, 270)]
+
+    def apply(k, code):
+        im = S.imread_u(path, cv2.IMREAD_COLOR)
+        if k != 1.0: im = cv2.resize(im, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+        if code is not None: im = cv2.rotate(im, code)
+        os.makedirs(tmpdir, exist_ok=True)
+        tmp = os.path.join(tmpdir, 'prep.png'); S.imwrite_u(tmp, im)
+        notes = []
+        if code is not None: notes.append('Перекрестия на скане были не сверху: программа повернула лист так, чтобы они оказались вверху. Чертёж получится в этой ориентации.')
+        if k != 1.0: notes.append('Разрешение скана около %d dpi: программа привела его к 600 dpi. Для лучшей точности сканируйте сразу на 600 dpi.' % round(600 / k))
+        return tmp, notes
+
+    def variant(k, code):
+        gs = g if k == 1.0 else cv2.resize(g, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+        return gs if code is None else cv2.rotate(gs, code)
+
+    for code, deg in rots[1:]:                       # лист лежал боком или вверх ногами (разрешение 600 dpi)
+        if ok(_cross_dist(variant(1.0, code), 'top')): return apply(1.0, code)
+    if ok(_cross_dist(g, 'any')): return path, []    # перекрестия где-то на листе: режим «детали выдавлены»
+    for k in (0.5, 1.0, 0.75, 1.5, 2.0, 0.25):       # другое разрешение
+        for code, deg in rots:
+            if k == 1.0 and code is None: continue
+            gr = variant(k, code)
+            if ok(_cross_dist(gr, 'top')) or (code is None and ok(_cross_dist(gr, 'any'))): return apply(k, code)
+    return path, []
+
+
+def silhouette_kind(path):
+    """'colour' или 'grey': как и в движке, цветной скан отделяет деталь по насыщенности дерева (тени на нём почти не мешают)."""
+    import numpy as np, cv2
+    S = _engine()
+    im = S.imread_u(path, cv2.IMREAD_COLOR)
+    if im is None: return 'grey'
+    sat = cv2.cvtColor(im, cv2.COLOR_BGR2HSV)[..., 1]
+    return 'colour' if np.percentile(sat[::4, ::4], 99) > 60 else 'grey'
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# понятные сообщения об ошибках и «светофор»
+# ----------------------------------------------------------------------------------------------------------------
+def explain_error(text):
+    t = str(text)
+    if 'cross marks not found' in t:
+        return ('Не нашёл два перекрестия, по которым задаётся масштаб. Проверьте: оба перекрестия попали в скан и чёткие; '
+                'скан не пересвечен (белый фон должен быть светло-серым, а не белым «в ноль»); в драйвере сканера '
+                'выключены автоконтраст и «улучшение»; разрешение 600 dpi.')
+    if 'cannot read image' in t:
+        return 'Не удалось открыть файл как изображение.'
+    if 'PermissionError' in t or 'Permission denied' in t or 'Errno 13' in t:
+        return 'Нет прав записи в папку результата. Выберите другую папку кнопкой «Другая папка…».'
+    if 'No space left' in t or 'Errno 28' in t:
+        return 'На диске не хватило места для результата.'
+    if 'MemoryError' in t:
+        return 'Не хватило памяти. Закройте лишние программы или сканируйте с разрешением 600 dpi, а не выше.'
+    return ('Не получилось обработать этот скан. Подробности сохранены в файле «имя_ошибка.txt» рядом с результатом: '
+            'пришлите его разработчику вместе со сканом.')
+
+
+def analyse_report(report):
+    """Разбор отчёта движка: число деталей/отверстий, отклонения, длинные непрожжённые места."""
+    faces = []
+    for m in re.finditer(r'face (\d+): perimeter ([\d.]+) mm, deviation from scan line: median ([\d.]+), 95% ([\d.]+), max ([\d.]+) mm', report):
+        faces.append(dict(id=int(m.group(1)), per=float(m.group(2)), med=float(m.group(3)), p95=float(m.group(4)), mx=float(m.group(5))))
+    m = re.search(r'DXF written: (\d+) closed CUT contours, (\d+) holes', report)
+    n_c, n_h = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    m = re.search(r'longer unlit stretches[^:]*: (\d+)', report)
+    n_gap = int(m.group(1)) if m else 0
+    return dict(faces=faces, contours=n_c, holes=n_h, gaps=n_gap)
+
+
+def traffic_light(info, mode_used, kind):
+    """-> (уровень, итоговая фраза, [подробности])"""
+    det = []
+    level = GREEN
+    if info['contours'] == 0:
+        return RED, 'Деталей на скане не найдено.', ['Проверьте, что линии контура видны и режим выбран верно.']
+    p95 = max([f['p95'] for f in info['faces']] or [0.0]); mx = max([f['mx'] for f in info['faces']] or [0.0])
+    if p95 > 0.5 or mx > 2.5:
+        level = YELLOW
+        det.append('Местами контур заметно отличается от линии на скане (до %.1f мм). Посмотрите картинку.' % mx)
+    if info['gaps'] > 0:
+        level = YELLOW
+        det.append('На линии есть длинные непрожжённые участки (%d шт.): контур там дорисован, проверьте.' % info['gaps'])
+    if mode_used == 'silhouette':
+        det.append('Режим «детали выдавлены»: контур взят по краю детали.')
+        if kind == 'grey':
+            level = YELLOW
+            det.append('Скан серый, и детали лежат без шаблона: тени могут сместить контур, особенно в узких пазах и у выступов. '
+                       'Проверьте картинку. Для надёжного результата сканируйте цветным на чёрной матовой бумаге при закрытой крышке.')
+    head = 'Деталей: %d, отверстий: %d. Отклонение от скана: до %.2f мм (у 95%% точек).' % (info['contours'], info['holes'], p95)
+    return level, head, det
+
+
+def worst(a, b): return a if LEVEL_RANK[a] >= LEVEL_RANK[b] else b
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# обработка одного скана
+# ----------------------------------------------------------------------------------------------------------------
+def safe_name(path):
+    base = os.path.splitext(os.path.basename(path))[0]
+    return re.sub(r'[\\/:*?"<>|]+', '_', base).strip() or 'scan'
+
+
+def process_one(path, ruler_mm, outdir, mode='auto', name=None):
+    """Обёртка: временная папка для исправленной копии скана всегда удаляется."""
+    tmpdir = tempfile.mkdtemp(prefix='s2d_prep_')
+    try: return _process_one(path, ruler_mm, outdir, mode, name, tmpdir)
+    finally: shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _process_one(path, ruler_mm, outdir, mode, name, tmpdir):
+    """Полный цикл для одного файла. Никогда не бросает исключений: всё в словаре результата."""
+    S = _engine()
+    name = name or safe_name(path)
+    res = dict(file=path, name=name, outdir=outdir, ruler=ruler_mm, dxf=None, s2d=None, overlay=None, level=GREEN, head='', details=[])
+    # убрать результаты прошлого запуска: иначе при ошибке в папке останется устаревший DXF
+    for suf in ('.dxf', '.s2d', '_overlay.png', '_report.txt', '_ошибка.txt'):
+        try: os.remove(os.path.join(outdir, name + suf))
+        except OSError: pass
+    use_path, notes = path, []
+    try:
+        use_path, notes = prep_scan(path, ruler_mm, tmpdir)
+    except Exception:
+        use_path, notes = path, []
+    try:
+        checks = check_scan(path, ruler_mm, skip_dpi=(use_path != path))
+    except Exception:
+        checks = []
+    res['details'].extend(notes)
+    for lv, tx in checks:
+        res['level'] = worst(res['level'], lv); res['details'].append(tx)
+    if any(lv == RED for lv, _ in checks):
+        res['head'] = LEVEL_TITLE[RED]; res['level'] = RED
+        return res
+    buf = io.StringIO(); err = None
+    with contextlib.redirect_stdout(buf):
+        try:
+            dxf = S.convert(use_path, outdir, name, ruler_mm, mode=mode)
+        except SystemExit as e:
+            err = str(e.code) if e.code is not None else 'exit'
+        except MemoryError:
+            err = 'MemoryError'
+        except Exception:
+            err = traceback.format_exc()
+    if err is not None:
+        try:
+            os.makedirs(outdir, exist_ok=True)
+            with open(os.path.join(outdir, name + '_ошибка.txt'), 'w', encoding='utf-8') as f:
+                f.write('Файл: %s\nРасстояние между перекрестиями: %s мм\nРежим: %s\n\n%s\n\n--- журнал ---\n%s\n' % (path, ruler_mm, mode, err, buf.getvalue()))
+        except Exception:
+            pass
+        res.update(level=RED, head=LEVEL_TITLE[RED], details=[explain_error(err)] + res['details'])
+        return res
+    res['dxf'] = dxf
+    s2d = os.path.join(outdir, name + '.s2d'); res['s2d'] = s2d if os.path.isfile(s2d) else None
+    ov = os.path.join(outdir, name + '_overlay.png')
+    res['overlay'] = ov if os.path.isfile(ov) else None
+    try:
+        with open(os.path.join(outdir, name + '_report.txt'), encoding='utf-8') as f: report = f.read()
+    except Exception:
+        report = ''
+    mode_used = getattr(S, 'LAST_MODE', None)
+    kind = None
+    if mode_used == 'silhouette':
+        try: kind = silhouette_kind(use_path)
+        except Exception: kind = 'grey'
+    lv, head, det = traffic_light(analyse_report(report), mode_used, kind)
+    res['level'] = worst(res['level'], lv)
+    res['head'] = head
+    res['details'] = det + res['details']
+    try:
+        if res['s2d']:
+            import scan2dxf_fix as FX
+            nfl = len(FX.Fixer(dxf, res['s2d']).suspects())
+            if nfl: res['details'].append('Программа отметила мест, которые стоит проверить: %d. Откройте «Править контур…» и нажмите «Следующее сомнительное место».' % nfl)
+    except Exception:
+        pass
+    if res['level'] == GREEN:
+        res['details'].append('Откройте картинку и убедитесь, что красная линия идёт по краю детали.')
+    return res
+
+
+def collect_images(folder):
+    try: names = sorted(os.listdir(folder))
+    except OSError: return []
+    return [os.path.join(folder, n) for n in names if n.lower().endswith(IMG_EXT) and '_overlay' not in n.lower()]
+
+
+def default_outdir(path):
+    return os.path.join(os.path.dirname(os.path.abspath(path)), 'DXF')
+
+
+def open_path(p):
+    try:
+        if sys.platform.startswith('win'): os.startfile(p)
+        elif sys.platform == 'darwin': subprocess.Popen(['open', p])
+        else: subprocess.Popen(['xdg-open', p])
+    except Exception:
+        pass
+
+
+def preview_png_b64(path, box=(520, 520)):
+    """Уменьшенный PNG для tkinter.PhotoImage без Pillow: масштабируем средствами OpenCV."""
+    import cv2, numpy as np
+    S = _engine()
+    im = S.imread_u(path, cv2.IMREAD_COLOR)
+    if im is None: return None
+    h, w = im.shape[:2]; k = min(box[0] / w, box[1] / h, 1.0)
+    if k < 1.0: im = cv2.resize(im, (max(1, int(w * k)), max(1, int(h * k))), interpolation=cv2.INTER_AREA)
+    ok, enc = cv2.imencode('.png', im)
+    return base64.b64encode(enc.tobytes()).decode('ascii') if ok else None
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# окно
+# ----------------------------------------------------------------------------------------------------------------
+def run_gui(initial_files=()):
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+
+    st = load_settings()
+    root = tk.Tk()
+    root.title('Скан → DXF')
+    root.geometry('1040x700'); root.minsize(900, 600)
+
+    files = []            # пути к сканам
+    results = []          # словари process_one
+    state = dict(busy=False, q=None, photo=None, outdir=st.get('outdir') or '')
+
+    ruler_var = tk.StringVar(value=str(st.get('ruler_mm', '100')))
+    mode_var = tk.StringVar(value=st.get('mode', 'auto'))
+    out_var = tk.StringVar()
+    status_var = tk.StringVar(value='Добавьте сканы и нажмите «Преобразовать».')
+
+    left = ttk.Frame(root, padding=10); left.pack(side='left', fill='y')
+    right = ttk.Frame(root, padding=10); right.pack(side='left', fill='both', expand=True)
+
+    # --- 1. файлы
+    ttk.Label(left, text='1. Сканы', font=('', 11, 'bold')).pack(anchor='w')
+    fl = tk.Listbox(left, width=46, height=7, activestyle='none'); fl.pack(fill='x', pady=(2, 4))
+    fb = ttk.Frame(left); fb.pack(fill='x')
+
+    def refresh_files():
+        fl.delete(0, 'end')
+        for p in files: fl.insert('end', os.path.basename(p))
+        refresh_out()
+
+    def add_files(paths):
+        for p in paths:
+            p = os.path.abspath(p)
+            if os.path.isdir(p):
+                for q in collect_images(p):
+                    if q not in files: files.append(q)
+            elif p not in files: files.append(p)
+        refresh_files()
+
+    def pick_files():
+        ps = filedialog.askopenfilenames(title='Выберите сканы', initialdir=st.get('last_dir') or None,
+                                         filetypes=[('Сканы', '*.png *.tif *.tiff *.jpg *.jpeg *.bmp'), ('Все файлы', '*.*')])
+        if ps:
+            st['last_dir'] = os.path.dirname(ps[0]); add_files(ps)
+
+    def pick_folder():
+        d = filedialog.askdirectory(title='Папка со сканами', initialdir=st.get('last_dir') or None)
+        if d:
+            st['last_dir'] = d; add_files([d])
+
+    def clear_files():
+        del files[:]; refresh_files()
+
+    ttk.Button(fb, text='Добавить сканы…', command=pick_files).pack(side='left')
+    ttk.Button(fb, text='Папка…', command=pick_folder).pack(side='left', padx=4)
+    ttk.Button(fb, text='Очистить', command=clear_files).pack(side='left')
+
+    # --- 2. расстояние между перекрестиями
+    ttk.Label(left, text='2. Расстояние между перекрестиями, мм', font=('', 11, 'bold')).pack(anchor='w', pady=(12, 0))
+    ttk.Entry(left, textvariable=ruler_var, width=10).pack(anchor='w', pady=2)
+    ttk.Label(left, text='Измерьте штангенциркулем на готовом листе.\nПо умолчанию 100 мм.', foreground='#555').pack(anchor='w')
+
+    # --- 3. тип скана
+    ttk.Label(left, text='3. Тип скана', font=('', 11, 'bold')).pack(anchor='w', pady=(12, 0))
+    for val, txt in MODES:
+        ttk.Radiobutton(left, text=txt, value=val, variable=mode_var).pack(anchor='w')
+
+    # --- 4. куда сохранять
+    ttk.Label(left, text='4. Куда сохранить', font=('', 11, 'bold')).pack(anchor='w', pady=(12, 0))
+    ttk.Label(left, textvariable=out_var, wraplength=330, foreground='#555').pack(anchor='w')
+    ob = ttk.Frame(left); ob.pack(anchor='w', pady=2)
+
+    def refresh_out():
+        if state['outdir']: out_var.set('Папка: ' + state['outdir'])
+        else: out_var.set('Рядом со сканом, в папке «DXF»')
+
+    def pick_out():
+        d = filedialog.askdirectory(title='Папка для результата')
+        if d: state['outdir'] = d; refresh_out()
+
+    def auto_out():
+        state['outdir'] = ''; refresh_out()
+
+    ttk.Button(ob, text='Другая папка…', command=pick_out).pack(side='left')
+    ttk.Button(ob, text='Рядом со сканом', command=auto_out).pack(side='left', padx=4)
+    refresh_out()
+
+    run_btn = ttk.Button(left, text='Преобразовать')
+    run_btn.pack(fill='x', pady=(16, 4), ipady=6)
+    prog = ttk.Progressbar(left, mode='indeterminate'); prog.pack(fill='x')
+    ttk.Label(left, textvariable=status_var, wraplength=330, foreground='#333').pack(anchor='w', pady=4)
+    ttk.Label(left, text='Советы: скан 600 dpi, PNG или TIFF; автоулучшения в драйвере сканера выключены; '
+                         'детали без шаблона кладите на чёрную матовую бумагу.', wraplength=330, foreground='#777').pack(anchor='w', pady=(10, 0))
+
+    # --- результаты
+    ttk.Label(right, text='Результат', font=('', 11, 'bold')).pack(anchor='w')
+    rl = tk.Listbox(right, height=6, activestyle='none', exportselection=False); rl.pack(fill='x', pady=(2, 6))
+    info = tk.Text(right, height=7, wrap='word', state='disabled', relief='flat', background='#f4f4f4'); info.pack(fill='x')
+    pv = ttk.Label(right, text='Здесь будет картинка: красная линия на скане.', anchor='center'); pv.pack(fill='both', expand=True, pady=6)
+    rb = ttk.Frame(right); rb.pack(fill='x')
+    btn_dxf = ttk.Button(rb, text='Открыть DXF'); btn_img = ttk.Button(rb, text='Открыть картинку'); btn_dir = ttk.Button(rb, text='Открыть папку')
+    btn_fix = ttk.Button(rb, text='Править контур…')
+    for b in (btn_dxf, btn_img, btn_dir, btn_fix): b.pack(side='left', padx=(0, 6))
+
+    def set_info(text):
+        info.configure(state='normal'); info.delete('1.0', 'end'); info.insert('1.0', text); info.configure(state='disabled')
+
+    def current():
+        sel = rl.curselection()
+        return results[sel[0]] if sel else None
+
+    def show(_=None):
+        r = current()
+        if r is None: return
+        lines = [LEVEL_TITLE[r['level']] + '. ' + r['head']] + ['• ' + d for d in r['details']]
+        set_info('\n'.join(lines))
+        state['photo'] = None
+        if r['overlay']:
+            try:
+                b64 = preview_png_b64(r['overlay'])
+                if b64:
+                    state['photo'] = tk.PhotoImage(data=b64); pv.configure(image=state['photo'], text='')
+            except Exception:
+                pv.configure(image='', text='Не удалось показать картинку. Нажмите «Открыть картинку».')
+        else:
+            pv.configure(image='', text='Картинки нет.')
+
+    rl.bind('<<ListboxSelect>>', show)
+    btn_dxf.configure(command=lambda: current() and current()['dxf'] and open_path(current()['dxf']))
+    btn_img.configure(command=lambda: current() and current()['overlay'] and open_path(current()['overlay']))
+    btn_dir.configure(command=lambda: current() and open_path(current()['outdir']))
+
+    def edit_current():
+        r = current()
+        if r is None: return
+        if not r.get('dxf') or not r.get('s2d'):
+            messagebox.showinfo('Скан → DXF', 'Для этого результата нет данных для правки. Преобразуйте скан заново.'); return
+        open_editor(root, r)
+
+    btn_fix.configure(command=edit_current)
+
+    # --- запуск
+    def worker(q, jobs, ruler, mode):
+        used = set()
+        try:
+            for i, p in enumerate(jobs):
+                q.put(('start', i, p))
+                od = state['outdir'] or default_outdir(p)
+                nm = safe_name(p); k = 2
+                while (od, nm) in used:            # scan.png и scan.tif в одной папке не должны затирать друг друга
+                    nm = '%s_%d' % (safe_name(p), k); k += 1
+                used.add((od, nm))
+                try:
+                    r = process_one(p, ruler, od, mode, nm)
+                except Exception:
+                    r = dict(file=p, name=nm, outdir=od, dxf=None, overlay=None, level=RED, head=LEVEL_TITLE[RED],
+                             details=['Неожиданная ошибка при обработке этого файла.\n' + traceback.format_exc()[-400:]])
+                q.put(('done', i, r))
+        finally:
+            q.put(('end', 0, None))
+
+    def poll():
+        q = state['q']
+        try:
+            while True:
+                kind, i, payload = q.get_nowait()
+                if kind == 'start':
+                    status_var.set('Обрабатываю %d из %d: %s. Обычно от 30 секунд до нескольких минут.' % (i + 1, state['n'], os.path.basename(payload)))
+                elif kind == 'done':
+                    results.append(payload)
+                    rl.insert('end', '%s  —  %s' % (payload['name'], LEVEL_TITLE[payload['level']]))
+                    rl.itemconfig('end', background=LEVEL_BG[payload['level']])
+                    rl.selection_clear(0, 'end'); rl.selection_set('end'); show()
+                elif kind == 'end':
+                    prog.stop(); state['busy'] = False; run_btn.configure(state='normal')
+                    status_var.set('Готово. Выберите файл в списке, чтобы посмотреть результат.')
+                    return
+        except queue.Empty:
+            pass
+        root.after(200, poll)
+
+    def start():
+        if state['busy']: return
+        if not files:
+            messagebox.showinfo('Скан → DXF', 'Сначала добавьте хотя бы один скан.'); return
+        ruler = parse_ruler(ruler_var.get())
+        if ruler is None:
+            messagebox.showwarning('Скан → DXF', 'Расстояние между перекрестиями должно быть числом в миллиметрах, например 100 или 99.9.'); return
+        st.update(ruler_mm=ruler_var.get().strip(), mode=mode_var.get(), outdir=state['outdir'])
+        save_settings(st)
+        del results[:]; rl.delete(0, 'end'); set_info('')
+        state['busy'] = True; state['q'] = queue.Queue(); state['n'] = len(files)
+        run_btn.configure(state='disabled'); prog.start(12)
+        threading.Thread(target=worker, args=(state['q'], list(files), ruler, mode_var.get()), daemon=True).start()
+        root.after(200, poll)
+
+    run_btn.configure(command=start)
+
+    def on_close():
+        if state['busy'] and not messagebox.askyesno('Скан → DXF', 'Идёт обработка. Закрыть окно и прервать её?'): return
+        root.destroy()
+        os._exit(0) if state['busy'] else None
+
+    root.protocol('WM_DELETE_WINDOW', on_close)
+    if initial_files: add_files(initial_files)
+    root.mainloop()
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# окно правки контура
+# ----------------------------------------------------------------------------------------------------------------
+def open_editor(master, result):
+    import tkinter as tk
+    from tkinter import ttk, messagebox, simpledialog
+    import cv2
+    import numpy as np
+    import scan2dxf_fix as FX
+
+    try:
+        fx = FX.Fixer(result['dxf'], result['s2d'])
+    except Exception as e:
+        messagebox.showerror('Правка контура', 'Не удалось открыть данные для правки: %s' % e); return
+    base = os.path.splitext(result['dxf'])[0]
+    out_dxf = base + '_правка.dxf'; out_json = base + '_правки.json'
+    saved_ops = []
+    try:
+        with open(out_json, encoding='utf-8') as f: saved_ops = json.load(f).get('ops', [])
+    except Exception:
+        pass
+    if saved_ops and messagebox.askyesno('Правка контура', 'Найдены сохранённые правки (%d шт.). Применить их к этому чертежу?' % len(saved_ops)):
+        ok, bad = fx.replay(saved_ops)
+        if bad: messagebox.showinfo('Правка контура', 'Применено %d, не удалось применить %d (контур отличается от прошлого раза).' % (ok, bad))
+
+    win = tk.Toplevel(master); win.title('Правка контура: ' + result['name']); win.geometry('1120x800')
+    st = dict(flags=[], cur=None, cx=0.0, cy=0.0, z=2.0, w=900, h=640, pending=None, photo=None, moved=False, press=None, drag=None,
+              dirty=bool(saved_ops and fx.ops), job=None, pv=None, await_face=None, measure=False, mm_marks=[])
+    MODES = {'Автоматически': 'auto', 'Прямая': 'line', 'Угол': 'corner', 'Дуга или кривая': 'arc'}
+    mode_var = tk.StringVar(value='Автоматически'); two_var = tk.BooleanVar(value=False); now_var = tk.BooleanVar(value=False)
+    msg = tk.StringVar(value=''); flag_var = tk.StringVar(value='')
+
+    bar = ttk.Frame(win, padding=(6, 6, 6, 2)); bar.pack(fill='x')
+    g1 = ttk.LabelFrame(bar, text=' Исправить: кликните по месту на контуре ', padding=6); g1.pack(side='left', padx=(0, 8))
+    r1 = ttk.Frame(g1); r1.pack(fill='x')
+    ttk.Label(r1, text='Что исправлять:').pack(side='left')
+    cb = ttk.Combobox(r1, textvariable=mode_var, values=list(MODES), state='readonly', width=16); cb.pack(side='left', padx=(4, 10))
+    cb.bind('<<ComboboxSelected>>', lambda e: recompute())
+    ttk.Checkbutton(r1, text='Участок двумя кликами', variable=two_var, command=lambda: reset_pending()).pack(side='left', padx=2)
+    ttk.Checkbutton(r1, text='Применять сразу', variable=now_var).pack(side='left', padx=6)
+    r2 = ttk.Frame(g1); r2.pack(fill='x', pady=(4, 0))
+    ttk.Button(r2, text='Применить  (Enter)', command=lambda: apply_preview()).pack(side='left')
+    ttk.Button(r2, text='Отмена  (Esc)', command=lambda: cancel()).pack(side='left', padx=4)
+    ttk.Button(r2, text='Отменить правку  (Z)', command=lambda: do_undo()).pack(side='left', padx=(10, 0))
+    g2 = ttk.LabelFrame(bar, text=' Поиск ошибок ', padding=6); g2.pack(side='left', padx=(0, 8))
+    ttk.Button(g2, text='Следующее сомнительное место  (N)', command=lambda: next_flag()).pack(anchor='w')
+    ttk.Label(g2, textvariable=flag_var, foreground='#555').pack(anchor='w', pady=(4, 0))
+    g3 = ttk.LabelFrame(bar, text=' Файл и проверка ', padding=6); g3.pack(side='left')
+    ttk.Button(g3, text='Проверить размер…', command=lambda: start_measure()).pack(anchor='w')
+    ttk.Button(g3, text='Сохранить  (Ctrl+S)', command=lambda: do_save()).pack(anchor='w', pady=(4, 0))
+    ttk.Button(bar, text='Показать всё  (F)', command=lambda: fit_view()).pack(side='right', anchor='n')
+    hint = ttk.Label(win, textvariable=msg, padding=(10, 6), wraplength=1080, font=('', 11)); hint.pack(fill='x')
+    cv = tk.Canvas(win, background='#ccc', highlightthickness=0); cv.pack(fill='both', expand=True)
+    ttk.Label(win, padding=(8, 2), foreground='#666',
+              text='Колесо: масштаб.  Перетаскивание: сдвиг.  Красный контур: результат программы.  Зелёное: что получится после правки.  Жёлтые кольца: сомнительные места.').pack(fill='x')
+
+    def say(text, bad=False):
+        msg.set(text); hint.configure(foreground='#b00020' if bad else '#1b5e20')
+
+    HELLO = ('Кликните по месту на красном контуре, которое нужно исправить: по прямому краю, по углу или по дуге. '
+             'Программа сама поймёт, что это, и покажет зелёным, что получится. Enter применит, Esc отменит.')
+
+    def refresh_flags():
+        try: st['flags'] = fx.suspects()
+        except Exception: st['flags'] = []
+        st['cur'] = None; flag_var.set('Сомнительных мест: %d' % len(st['flags']) if st['flags'] else 'Сомнительных мест нет')
+
+    def reset_pending():
+        st['pending'] = None; st['pv'] = None; st['await_face'] = None; redraw()
+
+    def mode_now(): return MODES.get(mode_var.get(), 'auto')
+
+    def show_preview(p1, p2=None):
+        """посчитать и показать, что получится; ничего не меняет в чертеже"""
+        try:
+            kind, text, k, old, new = fx.preview(p1, p2, mode_now())
+        except FX.SharedLine as e:
+            st['await_face'] = (p1, p2); st['pv'] = None; say(str(e), True); return False
+        except FX.FixError as e:
+            st['pv'] = None; say(str(e), True); return False
+        so, sn = fx.diff_segments(old, new)
+        st['pv'] = dict(p1=p1, p2=p2, kind=kind, segs=dict(old=so, new=sn), text=text)
+        names = {'line': 'Прямая по краю', 'corner': 'Угол', 'arc': 'Дуга'}
+        say('%s: %s  Нравится? Enter: применить. Не то: Esc, или кликните в другое место. Если программа поняла неверно, выберите «Что исправлять» вручную.' % (names.get(kind, kind), text))
+        return True
+
+    def recompute():
+        """после смены «Что исправлять» пересчитать предпросмотр для того же места"""
+        pv = st['pv']
+        if pv is not None: show_preview(pv['p1'], pv['p2']); redraw()
+        try: win.focus_set()
+        except Exception: pass
+
+    def apply_preview():
+        pv = st['pv']
+        if pv is None: say('Сначала кликните по месту, которое нужно исправить.', True); return
+        try:
+            kind, text = fx.fix_auto(pv['p1'], pv['p2'], mode_now())
+        except FX.FixError as e:
+            st['pv'] = None; say(str(e), True); redraw(); return
+        st['pv'] = None; st['dirty'] = True; refresh_flags(); say('Готово. %s Не понравилось: Z вернёт как было.' % text); redraw()
+
+    def cancel():
+        if st['measure']: st['measure'] = False; st['mm_marks'] = []
+        st['pending'] = None; st['pv'] = None; st['await_face'] = None; say(HELLO); redraw()
+
+    def next_flag():
+        if not st['flags']: say('Программа не нашла мест, где контур заметно расходится со сканом.'); return
+        st['cur'] = 0 if st['cur'] is None else (st['cur'] + 1) % len(st['flags']); r = st['flags'][st['cur']]
+        st['cx'], st['cy'] = r['pos']; st['z'] = max(st['z'], 22.0); st['pending'] = None; st['measure'] = False
+        shown = show_preview(np.array(r['pos'], float))
+        head = 'Место %d из %d. %s ' % (st['cur'] + 1, len(st['flags']), r['text'])
+        if shown: say(head + 'Предлагаю исправление (зелёным). Enter: принять. N: пропустить и перейти к следующему.')
+        else: say(head + 'Если это правда ошибка, кликните рядом и посмотрите, что предложит программа.', False)
+        redraw()
+
+    def canvas_size():
+        w = cv.winfo_width() if isinstance(cv.winfo_width(), int) else 0; h = cv.winfo_height() if isinstance(cv.winfo_height(), int) else 0
+        st['w'] = w if w > 50 else 900; st['h'] = h if h > 50 else 640
+
+    def fit_view():
+        canvas_size(); lo, hi = fx.bounds(); st['cx'], st['cy'] = (lo + hi) / 2
+        st['z'] = 0.92 * min(st['w'] / max(hi[0] - lo[0], 1), st['h'] / max(hi[1] - lo[1], 1)); redraw()
+
+    def redraw(_=None):
+        st['job'] = None; canvas_size()
+        marks = ([st['pending']] if st['pending'] is not None else []) + list(st.get('mm_marks', []))
+        pv = st['pv']['segs'] if st['pv'] else None
+        im = fx.render(st['cx'], st['cy'], st['z'], st['w'], st['h'], marks, st['flags'], st['cur'], pv)
+        ok, enc = cv2.imencode('.png', im)
+        if not ok: return
+        st['photo'] = tk.PhotoImage(data=base64.b64encode(enc.tobytes()).decode('ascii'))
+        cv.delete('all'); cv.create_image(0, 0, anchor='nw', image=st['photo'])
+
+    def later():
+        if st['job'] is None: st['job'] = win.after(30, redraw)
+
+    def parse_num(t):
+        try: v = float(str(t).strip().replace(',', '.').replace('мм', '').strip())
+        except ValueError: return None
+        return v if 1.0 <= v <= 2000.0 else None
+
+    def start_measure():
+        st['measure'] = True; st['pending'] = None; st['pv'] = None; st['mm_marks'] = []
+        say('Проверка размера: кликните на двух краях, между которыми вы мерили штангенциркулем (например, на противоположных сторонах детали). Esc: выйти.'); redraw()
+
+    def do_measure(a, b):
+        st['measure'] = False
+        d, pa, pb, how = fx.measure(a, b); st['mm_marks'] = [pa, pb]; redraw()
+        t = simpledialog.askstring('Проверка размера', 'По чертежу: %.2f мм (%s).\nСколько показал штангенциркуль, мм?' % (d, how), parent=win)
+        if not t: say('По чертежу %.2f мм. Измерение не завершено.' % d); return
+        val = parse_num(t)
+        if val is None: say('Введите размер в миллиметрах, например 57.5.', True); return
+        f = val / d; diff = val - d
+        if abs(diff) < 0.05 and abs(f - 1) < 0.0005:
+            say('Чертёж %.2f мм, штангенциркуль %.2f мм: совпадает.' % (d, val)); return
+        note = 'Расхождение %+.2f мм (%+.2f%%). ' % (diff, (f - 1) * 100)
+        r0 = result.get('ruler')
+        if r0: note += 'Если у других деталей такое же расхождение, то расстояние между перекрестиями на самом деле около %.2f мм, а не %.2f: впишите его в основном окне и преобразуйте скан заново. ' % (r0 * f, r0)
+        if abs(f - 1) > 0.1: say(note + 'Это слишком много: проверьте, что вы измеряли тот же размер.', True); return
+        if messagebox.askyesno('Проверка размера', note + '\n\nПодогнать масштаб всего чертежа на %+.2f%%?' % ((f - 1) * 100)):
+            fx.scale(f); st['dirty'] = True; refresh_flags(); st['mm_marks'] = []; say('Масштаб подогнан: теперь этот размер %.2f мм (с точностью шага сетки 0.05 мм).' % val)
+        else:
+            say(note)
+
+    def to_mm(ev): return fx.view_to_mm(ev.x, ev.y, st['cx'], st['cy'], st['z'], st['w'], st['h'])
+
+    def on_wheel(ev):
+        d = getattr(ev, 'delta', 0) or (120 if getattr(ev, 'num', 0) == 4 else -120)
+        f = 1.25 if d > 0 else 0.8; p = to_mm(ev); nz = min(max(st['z'] * f, 0.5), 400.0)
+        # точка под курсором остаётся на месте
+        st['cx'] = p[0] - (ev.x - st['w'] / 2) / nz; st['cy'] = p[1] + (ev.y - st['h'] / 2) / nz; st['z'] = nz; later()
+
+    def on_press(ev):
+        st['press'] = (ev.x, ev.y); st['drag'] = (ev.x, ev.y, st['cx'], st['cy']); st['moved'] = False
+        try: cv.focus_set()
+        except Exception: pass
+
+    def on_motion(ev):
+        if st['drag'] is None: return
+        x0, y0, cx0, cy0 = st['drag']
+        if abs(ev.x - x0) + abs(ev.y - y0) > 5: st['moved'] = True
+        if st['moved']:
+            st['cx'] = cx0 - (ev.x - x0) / st['z']; st['cy'] = cy0 + (ev.y - y0) / st['z']; later()
+
+    def on_release(ev):
+        st['drag'] = None
+        if st['moved']: return
+        p = to_mm(ev)
+        try:
+            if st['measure']:
+                if st['pending'] is None: st['pending'] = p; st['mm_marks'] = []; say('Теперь кликните на втором крае.')
+                else: a, st['pending'] = st['pending'], None; do_measure(a, p)
+            elif st['await_face'] is not None:
+                p1, p2 = st['await_face']; k = fx.select_face_at(p)
+                if k is None: say('Кликните внутри контура нужной детали.', True)
+                else:
+                    st['await_face'] = None
+                    if show_preview(p1, p2) and now_var.get(): apply_preview()
+            elif two_var.get():
+                if st['pending'] is None: st['pending'] = p; st['pv'] = None; say('Теперь кликните в конце участка.')
+                else:
+                    a, st['pending'] = st['pending'], None
+                    if show_preview(a, p) and now_var.get(): apply_preview()
+            else:
+                if show_preview(p) and now_var.get(): apply_preview()
+        except FX.FixError as e:
+            st['pending'] = None; say(str(e), True)
+        except Exception as e:
+            st['pending'] = None; say('Не получилось: %s' % e, True)
+        redraw()
+
+    def do_undo():
+        say('Правка отменена.' if fx.undo() else 'Отменять нечего.', False); st['pending'] = None; st['pv'] = None; st['dirty'] = True; refresh_flags(); redraw()
+
+    def do_save():
+        try:
+            fx.save(out_dxf)
+            with open(out_json, 'w', encoding='utf-8') as f: json.dump({'ops': fx.ops}, f, ensure_ascii=False, indent=1)
+            st['dirty'] = False; say('Сохранено: ' + out_dxf)
+        except Exception as e:
+            say('Не удалось сохранить: %s' % e, True)
+
+    def on_key(ev):
+        ch = (getattr(ev, 'char', '') or '').lower(); ks = getattr(ev, 'keysym', '') or ''
+        if ch in ('z', 'я') or ks in ('z', 'Z', 'Cyrillic_ya', 'Cyrillic_YA'): do_undo()
+        elif ch in ('n', 'т') or ks in ('n', 'N', 'Cyrillic_te', 'Cyrillic_TE'): next_flag()
+        elif ch in ('f', 'а') or ks in ('f', 'F', 'Cyrillic_a', 'Cyrillic_A'): fit_view()
+
+    def on_close():
+        if st['dirty'] and messagebox.askyesnocancel('Правка контура', 'Сохранить исправленный чертёж?') is True: do_save()
+        win.destroy()
+
+    cv.bind('<MouseWheel>', on_wheel); cv.bind('<Button-4>', on_wheel); cv.bind('<Button-5>', on_wheel)
+    cv.bind('<ButtonPress-1>', on_press); cv.bind('<B1-Motion>', on_motion); cv.bind('<ButtonRelease-1>', on_release)
+    cv.bind('<Configure>', lambda e: later())
+    for seq in ('<Return>', '<KP_Enter>'): win.bind(seq, lambda e: apply_preview())
+    win.bind('<Escape>', lambda e: cancel()); win.bind('<Key>', on_key)
+    for seq in ('<Control-s>', '<Control-S>', '<Control-Cyrillic_yeru>', '<Control-Cyrillic_YERU>'): win.bind(seq, lambda e: do_save())
+    win.protocol('WM_DELETE_WINDOW', on_close)
+    refresh_flags(); say(HELLO); win.after(100, fit_view)
+    try: win.focus_set()
+    except Exception: pass
+    return dict(fx=fx, st=st, handlers=dict(next_flag=next_flag, press=on_press, release=on_release, motion=on_motion, wheel=on_wheel, save=do_save, undo=do_undo, fit=fit_view,
+                                            apply=apply_preview, cancel=cancel, measure=start_measure, mode_var=mode_var, two_var=two_var, now_var=now_var, key=on_key))
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        import numpy, cv2, scipy, skimage  # noqa: F401
+    except ImportError as e:
+        msg = 'Не установлены нужные библиотеки (%s).\nЗапустите «Установка.bat» один раз и повторите.' % e
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+            r = tk.Tk(); r.withdraw(); messagebox.showerror('Скан → DXF', msg); r.destroy()
+        except Exception:
+            print(msg)
+        return 1
+    run_gui(argv)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
