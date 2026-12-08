@@ -37,6 +37,9 @@ def _engine():
 # настройки
 # ----------------------------------------------------------------------------------------------------------------
 SCALE_MIN, SCALE_MAX = 0.5, 2.0
+FALLBACK_DPI_LABELS = {'auto': 'Авто', '600': '600', '300': '300', '1200': '1200'}
+FALLBACK_DPI_VALUES = {v: k for k, v in FALLBACK_DPI_LABELS.items()}
+FALLBACK_DPI_MODES = tuple(FALLBACK_DPI_LABELS)
 
 
 def _valid_scale(value):
@@ -47,14 +50,29 @@ def _valid_scale(value):
     return min(SCALE_MAX, max(SCALE_MIN, v))
 
 
+def _valid_dpi_mode(value):
+    v = str(value).strip().lower()
+    return v if v in FALLBACK_DPI_MODES else 'auto'
+
+
+def _valid_bool(value, default=True):
+    if isinstance(value, bool): return value
+    if isinstance(value, str): return value.strip().lower() not in ('', '0', 'false', 'no', 'off')
+    if isinstance(value, (int, float)): return bool(value)
+    return default
+
+
 def load_settings():
-    d = {'ruler_mm': '100', 'mode': 'auto', 'outdir': '', 'last_dir': '', 'scanner_sx': 1.0, 'scanner_sy': 1.0}
+    d = {'ruler_mm': '100', 'mode': 'auto', 'outdir': '', 'last_dir': '', 'scanner_sx': 1.0, 'scanner_sy': 1.0,
+         'allow_dpi_fallback': True, 'fallback_dpi_mode': 'auto'}
     try:
         with open(SETTINGS_FILE, encoding='utf-8') as f: d.update(json.load(f))
     except Exception:
         pass
     d['scanner_sx'] = _valid_scale(d.get('scanner_sx'))
     d['scanner_sy'] = _valid_scale(d.get('scanner_sy'))
+    d['allow_dpi_fallback'] = _valid_bool(d.get('allow_dpi_fallback'))
+    d['fallback_dpi_mode'] = _valid_dpi_mode(d.get('fallback_dpi_mode'))
     return d
 
 
@@ -91,6 +109,63 @@ def resolve_scan_axes(scanner_sx, scanner_sy, rot_deg=0):
     return scanner_sx, scanner_sy
 
 
+def resolve_fallback_dpi(allow_fallback, fallback_mode, img_dpi, rescaled_to_600=False):
+    """DPI для режима «без крестов» или None, если режим выключен.
+
+    Если prep_scan уже привёл картинку к 600 dpi, возвращаем 600.0: иначе движок
+    применит масштаб второй раз.
+    """
+    if not allow_fallback: return None
+    if rescaled_to_600: return 600.0
+    mode = str(fallback_mode).strip().lower()
+    if mode in ('300', '600', '1200'): return float(mode)
+    try: v = float(img_dpi)
+    except (TypeError, ValueError): return 600.0
+    return v if math.isfinite(v) and v > 120 else 600.0
+
+
+def read_img_dpi(path):
+    """DPI из метаданных PNG/JPEG. -> float или None, если метаданных нет."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(8)
+            if head == b'\x89PNG\r\n\x1a\n':
+                while True:
+                    hdr = f.read(8)
+                    if len(hdr) < 8: return None
+                    length = int.from_bytes(hdr[:4], 'big'); ctype = hdr[4:8]
+                    if ctype == b'pHYs':
+                        data = f.read(length)
+                        if len(data) >= 9 and data[8] == 1:
+                            dpi = int.from_bytes(data[:4], 'big') * 0.0254
+                            return dpi if math.isfinite(dpi) and dpi > 0 else None
+                        return None
+                    if ctype in (b'IDAT', b'IEND'): return None
+                    f.seek(length + 4, 1)
+            if head[:2] == b'\xff\xd8':
+                f.seek(2)
+                while True:
+                    b = f.read(1)
+                    if not b: return None
+                    if b != b'\xff': continue
+                    marker = f.read(1)
+                    while marker == b'\xff': marker = f.read(1)
+                    if not marker: return None
+                    m = marker[0]
+                    if m in (0xd8, 0xd9) or 0xd0 <= m <= 0xd7: continue
+                    ln = int.from_bytes(f.read(2), 'big')
+                    if ln < 2: return None
+                    data = f.read(ln - 2)
+                    if m == 0xe0 and data.startswith(b'JFIF\x00') and len(data) >= 12:
+                        units = data[7]; xd = int.from_bytes(data[8:10], 'big')
+                        if xd <= 0: return None
+                        return float(xd) if units == 1 else (xd * 2.54 if units == 2 else None)
+                    if m == 0xda: return None
+    except Exception:
+        return None
+    return None
+
+
 def calibrate_from_segments(p1x, p2x, real_x, p1y, p2y, real_y, cur_sx=1.0, cur_sy=1.0, rot_deg=0):
     """Калибровка X/Y по двум кликам и двум размерам со штангенциркуля. -> (fx, fy, new_sx, new_sy).
 
@@ -111,7 +186,7 @@ def calibrate_from_segments(p1x, p2x, real_x, p1y, p2y, real_y, cur_sx=1.0, cur_
 # ----------------------------------------------------------------------------------------------------------------
 # проверка скана до запуска
 # ----------------------------------------------------------------------------------------------------------------
-def check_scan(path, ruler_mm, skip_dpi=False):
+def check_scan(path, ruler_mm, skip_dpi=False, allow_dpi_fallback=None):
     """Возвращает список (уровень, текст). Уровень YELLOW = предупреждение, RED = дальше идти нельзя."""
     import numpy as np, cv2
     S = _engine()
@@ -134,7 +209,15 @@ def check_scan(path, ruler_mm, skip_dpi=False):
     for finder in (S.find_crosses, S.find_crosses_any):
         try: pts = finder(g); break
         except (SystemExit, Exception): pts = None
-    if pts is not None and not skip_dpi:
+    if pts is None:
+        if allow_dpi_fallback is None: allow_dpi_fallback = bool(load_settings().get('allow_dpi_fallback', True))
+        if allow_dpi_fallback:
+            msgs.append((YELLOW, 'Перекрестия не найдены: масштаб будет определён по DPI скана. '
+                                 'Проверьте размеры готового DXF и при необходимости уточните через «Калибр. X/Y».'))
+        else:
+            msgs.append((RED, 'Не найдены два перекрестия для масштаба. Включите «Без крестов — масштаб по DPI» '
+                              'или отсканируйте лист с перекрестиями.'))
+    elif not skip_dpi:
         d = float(np.hypot(*(np.asarray(pts[1]) - np.asarray(pts[0]))))
         dpi = d / ruler_mm * 25.4
         near = min(STD_DPI, key=lambda s: abs(s - dpi))
@@ -243,8 +326,9 @@ def analyse_report(report):
     m = re.search(r'longer unlit stretches[^:]*: (\d+)', report)
     n_gap = int(m.group(1)) if m else 0
     missing_face_metrics = n_c > 0 and not faces
+    dpi_fallback = 'scale source: DPI fallback' in report
     return dict(faces=faces, contours=n_c, holes=n_h, gaps=n_gap,
-                invalid_metrics=invalid_metrics, missing_face_metrics=missing_face_metrics)
+                invalid_metrics=invalid_metrics, missing_face_metrics=missing_face_metrics, dpi_fallback=dpi_fallback)
 
 
 def traffic_light(info, mode_used, kind):
@@ -271,6 +355,9 @@ def traffic_light(info, mode_used, kind):
             det.append('Скан серый, и детали лежат без шаблона: тени могут сместить контур, особенно в узких пазах и у выступов. '
                        'Проверьте картинку. Для надёжного результата сканируйте цветным на чёрной матовой бумаге при закрытой крышке.')
     head = 'Деталей: %d, отверстий: %d. Отклонение от скана: до %.2f мм (у 95%% точек).' % (info['contours'], info['holes'], p95)
+    if info.get('dpi_fallback') and level != RED:
+        level = YELLOW
+        det.append('Без эталонных крестов (по DPI): проверьте размеры и при необходимости уточните через «Калибр. X/Y».')
     return level, head, det
 
 
@@ -285,34 +372,45 @@ def safe_name(path):
     return re.sub(r'[\\/:*?"<>|]+', '_', base).strip() or 'scan'
 
 
-def process_one(path, ruler_mm, outdir, mode='auto', name=None, scanner_sx=None, scanner_sy=None):
+def process_one(path, ruler_mm, outdir, mode='auto', name=None, scanner_sx=None, scanner_sy=None,
+                fallback_dpi=None, allow_dpi_fallback=None, fallback_dpi_mode=None):
     """Обёртка: временная папка для исправленной копии скана всегда удаляется.
-    scanner_sx/scanner_sy: поправки сканера; None -> берутся из настроек."""
+    scanner_sx/scanner_sy: поправки сканера; None -> берутся из настроек.
+    fallback_dpi: готовый DPI для режима «без крестов»; None -> вычислить из настроек."""
     tmpdir = tempfile.mkdtemp(prefix='s2d_prep_')
-    try: return _process_one(path, ruler_mm, outdir, mode, name, tmpdir, scanner_sx, scanner_sy)
+    try: return _process_one(path, ruler_mm, outdir, mode, name, tmpdir, scanner_sx, scanner_sy,
+                             fallback_dpi, allow_dpi_fallback, fallback_dpi_mode)
     finally: shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def _process_one(path, ruler_mm, outdir, mode, name, tmpdir, scanner_sx=None, scanner_sy=None):
+def _process_one(path, ruler_mm, outdir, mode, name, tmpdir, scanner_sx=None, scanner_sy=None,
+                 fallback_dpi=None, allow_dpi_fallback=None, fallback_dpi_mode=None):
     """Полный цикл для одного файла. Никогда не бросает исключений: всё в словаре результата."""
     S = _engine()
     st = load_settings()
     if scanner_sx is None: scanner_sx = st.get('scanner_sx', 1.0)
     if scanner_sy is None: scanner_sy = st.get('scanner_sy', 1.0)
+    if allow_dpi_fallback is None: allow_dpi_fallback = bool(st.get('allow_dpi_fallback', True))
+    if fallback_dpi_mode is None: fallback_dpi_mode = st.get('fallback_dpi_mode', 'auto')
     name = name or safe_name(path)
     res = dict(file=path, name=name, outdir=outdir, ruler=ruler_mm, dxf=None, s2d=None, overlay=None, level=GREEN, head='', details=[], rot_deg=0)
     # убрать результаты прошлого запуска: иначе при ошибке в папке останется устаревший DXF
     for suf in ('.dxf', '.s2d', '_overlay.png', '_report.txt', '_ошибка.txt'):
         try: os.remove(os.path.join(outdir, name + suf))
         except OSError: pass
-    use_path, notes, rot_deg = path, [], 0
+    use_path, notes, rot_deg, rescaled = path, [], 0, False
     try:
-        use_path, notes, rot_deg = prep_scan(path, ruler_mm, tmpdir)
+        prep = prep_scan(path, ruler_mm, tmpdir)
+        use_path, notes, rot_deg = prep[0], prep[1], prep[2]
+        rescaled = bool(prep[3]) if len(prep) > 3 else (use_path != path)
     except Exception:
-        use_path, notes, rot_deg = path, [], 0
+        use_path, notes, rot_deg, rescaled = path, [], 0, False
     res['rot_deg'] = rot_deg
+    if fallback_dpi is None:
+        fallback_dpi = resolve_fallback_dpi(allow_dpi_fallback, fallback_dpi_mode, read_img_dpi(path),
+                                            rescaled_to_600=rescaled)
     try:
-        checks = check_scan(path, ruler_mm, skip_dpi=(use_path != path))
+        checks = check_scan(path, ruler_mm, skip_dpi=(use_path != path), allow_dpi_fallback=allow_dpi_fallback)
     except Exception:
         checks = []
     res['details'].extend(notes)
@@ -325,7 +423,7 @@ def _process_one(path, ruler_mm, outdir, mode, name, tmpdir, scanner_sx=None, sc
     sx, sy = resolve_scan_axes(scanner_sx, scanner_sy, rot_deg)
     with contextlib.redirect_stdout(buf):
         try:
-            dxf = S.convert(use_path, outdir, name, ruler_mm, mode=mode, sx=sx, sy=sy)
+            dxf = S.convert(use_path, outdir, name, ruler_mm, mode=mode, sx=sx, sy=sy, fallback_dpi=fallback_dpi)
         except SystemExit as e:
             err = str(e.code) if e.code is not None else 'exit'
         except MemoryError:
@@ -526,6 +624,22 @@ def run_gui(initial_files=()):
     ttk.Button(calb, text='Сброс', command=reset_cal).pack(side='left', padx=4)
     refresh_cal()
 
+    # --- запасной масштаб по DPI, если перекрестий нет
+    dpi_fb_var = tk.BooleanVar(value=bool(st.get('allow_dpi_fallback', True)))
+    dpi_mode_var = tk.StringVar(value=FALLBACK_DPI_LABELS.get(st.get('fallback_dpi_mode', 'auto'), 'Авто'))
+    dpifb = ttk.Frame(left); dpifb.pack(anchor='w', pady=(10, 0))
+    ttk.Checkbutton(dpifb, text='Без крестов — масштаб по DPI', variable=dpi_fb_var).pack(side='left')
+    ttk.Combobox(dpifb, textvariable=dpi_mode_var, values=('Авто', '600', '300', '1200'), width=6,
+                 state='readonly').pack(side='left', padx=(6, 0))
+
+    def save_dpi_fallback(*_):
+        st['allow_dpi_fallback'] = bool(dpi_fb_var.get())
+        st['fallback_dpi_mode'] = FALLBACK_DPI_VALUES.get(dpi_mode_var.get(), 'auto')
+        save_settings(st)
+
+    dpi_fb_var.trace_add('write', save_dpi_fallback)
+    dpi_mode_var.trace_add('write', save_dpi_fallback)
+
     # --- 3. тип скана
     ttk.Label(left, text='3. Тип скана', font=('', 11, 'bold')).pack(anchor='w', pady=(12, 0))
     for val, txt in MODES:
@@ -653,7 +767,9 @@ def run_gui(initial_files=()):
         ruler = parse_ruler(ruler_var.get())
         if ruler is None:
             messagebox.showwarning('Скан → DXF', 'Расстояние между перекрестиями должно быть числом в миллиметрах, например 100 или 99.9.'); return
-        st.update(ruler_mm=ruler_var.get().strip(), mode=mode_var.get(), outdir=state['outdir'])
+        st.update(ruler_mm=ruler_var.get().strip(), mode=mode_var.get(), outdir=state['outdir'],
+                  allow_dpi_fallback=bool(dpi_fb_var.get()),
+                  fallback_dpi_mode=FALLBACK_DPI_VALUES.get(dpi_mode_var.get(), 'auto'))
         save_settings(st)
         del results[:]; rl.delete(0, 'end'); set_info('')
         state['busy'] = True; state['q'] = queue.Queue(); state['n'] = len(files)
