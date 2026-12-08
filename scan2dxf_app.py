@@ -220,11 +220,14 @@ def analyse_report(report):
     faces = []
     for m in re.finditer(r'face (\d+): perimeter ([\d.]+) mm, deviation from scan line: median ([\d.]+), 95% ([\d.]+), max ([\d.]+) mm', report):
         faces.append(dict(id=int(m.group(1)), per=float(m.group(2)), med=float(m.group(3)), p95=float(m.group(4)), mx=float(m.group(5))))
+    invalid_metrics = bool(re.search(r'deviation from scan line:[^\n]*\b(nan|inf)\b', report, re.IGNORECASE))
     m = re.search(r'DXF written: (\d+) closed CUT contours, (\d+) holes', report)
     n_c, n_h = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
     m = re.search(r'longer unlit stretches[^:]*: (\d+)', report)
     n_gap = int(m.group(1)) if m else 0
-    return dict(faces=faces, contours=n_c, holes=n_h, gaps=n_gap)
+    missing_face_metrics = n_c > 0 and not faces
+    return dict(faces=faces, contours=n_c, holes=n_h, gaps=n_gap,
+                invalid_metrics=invalid_metrics, missing_face_metrics=missing_face_metrics)
 
 
 def traffic_light(info, mode_used, kind):
@@ -233,6 +236,10 @@ def traffic_light(info, mode_used, kind):
     level = GREEN
     if info['contours'] == 0:
         return RED, 'Деталей на скане не найдено.', ['Проверьте, что линии контура видны и режим выбран верно.']
+    if info.get('invalid_metrics') or info.get('missing_face_metrics'):
+        return RED, 'Не удалось проверить отклонение контура от скана.', [
+            'В отчёте нет корректных данных об отклонении контура: значения nan/inf или строки «deviation from scan line» отсутствуют. '
+            'Такой результат нельзя считать проверенным. Посмотрите картинку и при необходимости переделайте скан.']
     p95 = max([f['p95'] for f in info['faces']] or [0.0]); mx = max([f['mx'] for f in info['faces']] or [0.0])
     if p95 > 0.5 or mx > 2.5:
         level = YELLOW

@@ -1639,20 +1639,23 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
         print('editor data not saved:', e_)
     open(out + '/' + prefix + '_report.txt', 'w', encoding='utf-8').write('\n'.join(rep))
     # ---------- overlay ----------
-    f3 = 5; sm = cv2.cvtColor(cv2.resize(g, (g.shape[1] // f3, g.shape[0] // f3), interpolation=cv2.INTER_AREA), cv2.COLOR_GRAY2BGR)
-    big = cv2.resize(sm, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR); s = 2.0 / f3
-    for fc in faces: cv2.polylines(big, [np.round(to_px(R(fc['poly'])) * s).astype(np.int32)], True, (0, 0, 255), 1, cv2.LINE_AA)
-    for h in holes: cv2.polylines(big, [np.round(to_px(h) * s).astype(np.int32)], True, (255, 0, 0), 1, cv2.LINE_AA)
-    for t in tabs: cv2.circle(big, tuple(np.round(to_px(t[4])[0] * s).astype(int)), 6, (0, 160, 0), 1, cv2.LINE_AA)
-    for t in longgaps: cv2.circle(big, tuple(np.round(to_px(t[4])[0] * s).astype(int)), 9, (255, 0, 255), 1, cv2.LINE_AA)
-    imwrite_u(out + '/' + prefix + '_overlay.png', big)
-    for zi, z_ in enumerate([q for q in __import__('os').environ.get('ZOOMS', '').split(';') if q]):
-        zx, zy = map(float, z_.split(',')); cx, cy = np.round(to_px(np.array([zx, zy]))[0]).astype(int); hw = int(float(__import__("os").environ.get("ZW", 4.5)) * SC)
-        crop = cv2.cvtColor(g[max(cy - hw, 0):cy + hw, max(cx - hw, 0):cx + hw], cv2.COLOR_GRAY2BGR); crop = cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-        for fc in faces:
-            pp = (to_px(R(fc['poly'])) - [max(cx - hw, 0), max(cy - hw, 0)]) * 3
-            cv2.polylines(crop, [np.round(pp).astype(np.int32)], True, (0, 0, 255), 1, cv2.LINE_AA)
-        imwrite_u(out + '/zoom%d.png' % zi, crop)
+    try:
+        f3 = 5; sm = cv2.cvtColor(cv2.resize(g, (g.shape[1] // f3, g.shape[0] // f3), interpolation=cv2.INTER_AREA), cv2.COLOR_GRAY2BGR)
+        big = cv2.resize(sm, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR); s = 2.0 / f3
+        for fc in faces: cv2.polylines(big, [np.round(to_px(R(fc['poly'])) * s).astype(np.int32)], True, (0, 0, 255), 1, cv2.LINE_AA)
+        for h in holes: cv2.polylines(big, [np.round(to_px(h) * s).astype(np.int32)], True, (255, 0, 0), 1, cv2.LINE_AA)
+        for t in tabs: cv2.circle(big, tuple(np.round(to_px(t[4])[0] * s).astype(int)), 6, (0, 160, 0), 1, cv2.LINE_AA)
+        for t in longgaps: cv2.circle(big, tuple(np.round(to_px(t[4])[0] * s).astype(int)), 9, (255, 0, 255), 1, cv2.LINE_AA)
+        imwrite_u(out + '/' + prefix + '_overlay.png', big)
+        for zi, z_ in enumerate([q for q in __import__('os').environ.get('ZOOMS', '').split(';') if q]):
+            zx, zy = map(float, z_.split(',')); cx, cy = np.round(to_px(np.array([zx, zy]))[0]).astype(int); hw = int(float(__import__("os").environ.get("ZW", 4.5)) * SC)
+            crop = cv2.cvtColor(g[max(cy - hw, 0):cy + hw, max(cx - hw, 0):cx + hw], cv2.COLOR_GRAY2BGR); crop = cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+            for fc in faces:
+                pp = (to_px(R(fc['poly'])) - [max(cx - hw, 0), max(cy - hw, 0)]) * 3
+                cv2.polylines(crop, [np.round(pp).astype(np.int32)], True, (0, 0, 255), 1, cv2.LINE_AA)
+            imwrite_u(out + '/zoom%d.png' % zi, crop)
+    except Exception as e_:
+        say('overlay not created: %s' % e_)
 
 
 
@@ -1740,20 +1743,25 @@ def convert(scan, outdir, name=None, ruler_mm=100.0, kerf=0.0, t_lo=None, t_hi=N
         if not (math.isfinite(v) and v > 0): raise ValueError('%s must be a positive finite number, got %r' % (axis, val))
         if axis == 'sx': sx = v
         else: sy = v
+    prev_t_lo = os.environ.get('T_LO')
+    prev_t_hi = os.environ.get('T_HI')
     rep = []
-    if t_lo is not None: os.environ['T_LO'] = str(t_lo)
-    if t_hi is not None: os.environ['T_HI'] = str(t_hi)
     name = name or os.path.splitext(os.path.basename(scan))[0]
     os.makedirs(outdir, exist_ok=True)
     work = os.path.join(outdir, '_work') if debug else tempfile.mkdtemp(prefix='s2d_')
     os.makedirs(work, exist_ok=True)
     try:
+        if t_lo is not None: os.environ['T_LO'] = str(t_lo)
+        else: os.environ.pop('T_LO', None)
+        if t_hi is not None: os.environ['T_HI'] = str(t_hi)
+        else: os.environ.pop('T_HI', None)
         if mode == 'auto':
             lines_err = None; mode_ = None
             try:
                 run(scan, work, ruler_mm); mode_ = 'lines'
                 # a real template has at least one large part; wood texture / shadows give only tiny specks (all < ~110 mm2)
-                big_ = max([f_['area'] for f_ in pickle.load(open(work + '/A.pkl', 'rb'))['faces']] or [0.0])
+                with open(work + '/A.pkl', 'rb') as f_:
+                    big_ = max([f_['area'] for f_ in pickle.load(f_)['faces']] or [0.0])
                 if big_ < MIN_PART_MM2: lines_err = 'only tiny regions found (largest %.0f mm2)' % big_
             except SystemExit as e_:
                 lines_err = str(e_)
@@ -1767,12 +1775,25 @@ def convert(scan, outdir, name=None, ruler_mm=100.0, kerf=0.0, t_lo=None, t_hi=N
             if mode_ == 'lines': run(scan, work, ruler_mm)
             if mode_ == 'silhouette': silhouette_A(scan, work, ruler_mm)
         LAST_MODE = mode_
-        main(scan, work, name, kerf, SX=sx, SY=sy)
+        try:
+            main(scan, work, name, kerf, SX=sx, SY=sy)
+        except Exception as e_:
+            if not os.path.isfile(os.path.join(work, name + '.dxf')): raise
+            say('overlay step failed, keeping the DXF: %s' % e_)
         shutil.copy(os.path.join(work, name + '.dxf'), os.path.join(outdir, name + '.dxf'))
-        if overlay: shutil.copy(os.path.join(work, name + '_overlay.png'), os.path.join(outdir, name + '_overlay.png'))
-        shutil.copy(os.path.join(work, name + '_report.txt'), os.path.join(outdir, name + '_report.txt'))
-        if os.path.isfile(os.path.join(work, name + '.s2d')): shutil.copy(os.path.join(work, name + '.s2d'), os.path.join(outdir, name + '.s2d'))
+        if overlay:
+            try: shutil.copy(os.path.join(work, name + '_overlay.png'), os.path.join(outdir, name + '_overlay.png'))
+            except Exception as e_: say('overlay not copied: %s' % e_)
+        try: shutil.copy(os.path.join(work, name + '_report.txt'), os.path.join(outdir, name + '_report.txt'))
+        except Exception as e_: say('report not copied: %s' % e_)
+        if os.path.isfile(os.path.join(work, name + '.s2d')):
+            try: shutil.copy(os.path.join(work, name + '.s2d'), os.path.join(outdir, name + '.s2d'))
+            except Exception as e_: say('editor data not copied: %s' % e_)
     finally:
+        if prev_t_lo is None: os.environ.pop('T_LO', None)
+        else: os.environ['T_LO'] = prev_t_lo
+        if prev_t_hi is None: os.environ.pop('T_HI', None)
+        else: os.environ['T_HI'] = prev_t_hi
         if not debug: shutil.rmtree(work, ignore_errors=True)
     return os.path.join(outdir, name + '.dxf')
 
