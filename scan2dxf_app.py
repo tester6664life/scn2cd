@@ -7,7 +7,7 @@
 
 Логика (проверка скана, понятные ошибки, «светофор») не зависит от tkinter и проверяется отдельно.
 """
-import os, sys, re, json, io, traceback, threading, queue, contextlib, subprocess, base64, tempfile, shutil
+import os, sys, re, json, math, io, traceback, threading, queue, contextlib, subprocess, base64, tempfile, shutil
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in sys.path: sys.path.insert(0, APP_DIR)
@@ -36,12 +36,25 @@ def _engine():
 # ----------------------------------------------------------------------------------------------------------------
 # настройки
 # ----------------------------------------------------------------------------------------------------------------
+SCALE_MIN, SCALE_MAX = 0.5, 2.0
+
+
+def _valid_scale(value):
+    """Масштаб сканера: конечное число в 0.5..2.0. Некорректное значение -> 1.0, крайние подрезаем по границам."""
+    try: v = float(value)
+    except (TypeError, ValueError): return 1.0
+    if not math.isfinite(v): return 1.0
+    return min(SCALE_MAX, max(SCALE_MIN, v))
+
+
 def load_settings():
-    d = {'ruler_mm': '100', 'mode': 'auto', 'outdir': '', 'last_dir': ''}
+    d = {'ruler_mm': '100', 'mode': 'auto', 'outdir': '', 'last_dir': '', 'scanner_sx': 1.0, 'scanner_sy': 1.0}
     try:
         with open(SETTINGS_FILE, encoding='utf-8') as f: d.update(json.load(f))
     except Exception:
         pass
+    d['scanner_sx'] = _valid_scale(d.get('scanner_sx'))
+    d['scanner_sy'] = _valid_scale(d.get('scanner_sy'))
     return d
 
 
@@ -58,6 +71,16 @@ def parse_ruler(text):
     try: v = float(t)
     except ValueError: return None
     return v if 20.0 <= v <= 1000.0 else None
+
+
+def resolve_scan_axes(scanner_sx, scanner_sy, rot_deg=0):
+    """Поправки сканера по осям с учётом поворота листа. -> (sx, sy).
+
+    При повороте на 90/270 градусов каретка и датчик сканера меняются местами,
+    поэтому поправки X и Y тоже меняются местами.
+    """
+    if rot_deg % 180 == 90: return scanner_sy, scanner_sx
+    return scanner_sx, scanner_sy
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -116,17 +139,18 @@ def _cross_dist(g, which):
 def prep_scan(path, ruler_mm, tmpdir):
     """Движок настроен на скан 600 dpi с перекрестиями в верхней полосе листа. Если лист лежал повёрнутым или разрешение другое
     (300, 400, 1200 dpi), подбираем поворот и масштаб, при которых расстояние между перекрестиями выходит как у 600 dpi, и кладём
-    исправленную копию во временную папку. Обычный скан не трогаем: возвращается тот же путь. -> (путь, [пояснения])"""
+    исправленную копию во временную папку. Обычный скан не трогаем: возвращается тот же путь.
+    -> (путь, [пояснения], угол поворота 0/90/180/270)"""
     import numpy as np, cv2
     S = _engine()
     g = S.imread_u(path, cv2.IMREAD_GRAYSCALE)
-    if g is None: return path, []
+    if g is None: return path, [], 0
     exp = ruler_mm * 600.0 / 25.4
     ok = lambda d: d is not None and abs(d / exp - 1) < 0.04
-    if ok(_cross_dist(g, 'top')): return path, []
+    if ok(_cross_dist(g, 'top')): return path, [], 0
     rots = [(None, 0), (cv2.ROTATE_90_CLOCKWISE, 90), (cv2.ROTATE_180, 180), (cv2.ROTATE_90_COUNTERCLOCKWISE, 270)]
 
-    def apply(k, code):
+    def apply(k, code, deg):
         im = S.imread_u(path, cv2.IMREAD_COLOR)
         if k != 1.0: im = cv2.resize(im, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
         if code is not None: im = cv2.rotate(im, code)
@@ -135,21 +159,21 @@ def prep_scan(path, ruler_mm, tmpdir):
         notes = []
         if code is not None: notes.append('Перекрестия на скане были не сверху: программа повернула лист так, чтобы они оказались вверху. Чертёж получится в этой ориентации.')
         if k != 1.0: notes.append('Разрешение скана около %d dpi: программа привела его к 600 dpi. Для лучшей точности сканируйте сразу на 600 dpi.' % round(600 / k))
-        return tmp, notes
+        return tmp, notes, deg
 
     def variant(k, code):
         gs = g if k == 1.0 else cv2.resize(g, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
         return gs if code is None else cv2.rotate(gs, code)
 
     for code, deg in rots[1:]:                       # лист лежал боком или вверх ногами (разрешение 600 dpi)
-        if ok(_cross_dist(variant(1.0, code), 'top')): return apply(1.0, code)
-    if ok(_cross_dist(g, 'any')): return path, []    # перекрестия где-то на листе: режим «детали выдавлены»
+        if ok(_cross_dist(variant(1.0, code), 'top')): return apply(1.0, code, deg)
+    if ok(_cross_dist(g, 'any')): return path, [], 0    # перекрестия где-то на листе: режим «детали выдавлены»
     for k in (0.5, 1.0, 0.75, 1.5, 2.0, 0.25):       # другое разрешение
         for code, deg in rots:
             if k == 1.0 and code is None: continue
             gr = variant(k, code)
-            if ok(_cross_dist(gr, 'top')) or (code is None and ok(_cross_dist(gr, 'any'))): return apply(k, code)
-    return path, []
+            if ok(_cross_dist(gr, 'top')) or (code is None and ok(_cross_dist(gr, 'any'))): return apply(k, code, deg)
+    return path, [], 0
 
 
 def silhouette_kind(path):
@@ -229,27 +253,32 @@ def safe_name(path):
     return re.sub(r'[\\/:*?"<>|]+', '_', base).strip() or 'scan'
 
 
-def process_one(path, ruler_mm, outdir, mode='auto', name=None):
-    """Обёртка: временная папка для исправленной копии скана всегда удаляется."""
+def process_one(path, ruler_mm, outdir, mode='auto', name=None, scanner_sx=None, scanner_sy=None):
+    """Обёртка: временная папка для исправленной копии скана всегда удаляется.
+    scanner_sx/scanner_sy: поправки сканера; None -> берутся из настроек."""
     tmpdir = tempfile.mkdtemp(prefix='s2d_prep_')
-    try: return _process_one(path, ruler_mm, outdir, mode, name, tmpdir)
+    try: return _process_one(path, ruler_mm, outdir, mode, name, tmpdir, scanner_sx, scanner_sy)
     finally: shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def _process_one(path, ruler_mm, outdir, mode, name, tmpdir):
+def _process_one(path, ruler_mm, outdir, mode, name, tmpdir, scanner_sx=None, scanner_sy=None):
     """Полный цикл для одного файла. Никогда не бросает исключений: всё в словаре результата."""
     S = _engine()
+    st = load_settings()
+    if scanner_sx is None: scanner_sx = st.get('scanner_sx', 1.0)
+    if scanner_sy is None: scanner_sy = st.get('scanner_sy', 1.0)
     name = name or safe_name(path)
-    res = dict(file=path, name=name, outdir=outdir, ruler=ruler_mm, dxf=None, s2d=None, overlay=None, level=GREEN, head='', details=[])
+    res = dict(file=path, name=name, outdir=outdir, ruler=ruler_mm, dxf=None, s2d=None, overlay=None, level=GREEN, head='', details=[], rot_deg=0)
     # убрать результаты прошлого запуска: иначе при ошибке в папке останется устаревший DXF
     for suf in ('.dxf', '.s2d', '_overlay.png', '_report.txt', '_ошибка.txt'):
         try: os.remove(os.path.join(outdir, name + suf))
         except OSError: pass
-    use_path, notes = path, []
+    use_path, notes, rot_deg = path, [], 0
     try:
-        use_path, notes = prep_scan(path, ruler_mm, tmpdir)
+        use_path, notes, rot_deg = prep_scan(path, ruler_mm, tmpdir)
     except Exception:
-        use_path, notes = path, []
+        use_path, notes, rot_deg = path, [], 0
+    res['rot_deg'] = rot_deg
     try:
         checks = check_scan(path, ruler_mm, skip_dpi=(use_path != path))
     except Exception:
@@ -261,9 +290,10 @@ def _process_one(path, ruler_mm, outdir, mode, name, tmpdir):
         res['head'] = LEVEL_TITLE[RED]; res['level'] = RED
         return res
     buf = io.StringIO(); err = None
+    sx, sy = resolve_scan_axes(scanner_sx, scanner_sy, rot_deg)
     with contextlib.redirect_stdout(buf):
         try:
-            dxf = S.convert(use_path, outdir, name, ruler_mm, mode=mode)
+            dxf = S.convert(use_path, outdir, name, ruler_mm, mode=mode, sx=sx, sy=sy)
         except SystemExit as e:
             err = str(e.code) if e.code is not None else 'exit'
         except MemoryError:
@@ -353,7 +383,7 @@ def run_gui(initial_files=()):
 
     files = []            # пути к сканам
     results = []          # словари process_one
-    state = dict(busy=False, q=None, photo=None, outdir=st.get('outdir') or '')
+    state = dict(busy=False, q=None, photo=None, outdir=st.get('outdir') or '', last_rot_deg=0)
 
     ruler_var = tk.StringVar(value=str(st.get('ruler_mm', '100')))
     mode_var = tk.StringVar(value=st.get('mode', 'auto'))
@@ -404,6 +434,65 @@ def run_gui(initial_files=()):
     ttk.Label(left, text='2. Расстояние между перекрестиями, мм', font=('', 11, 'bold')).pack(anchor='w', pady=(12, 0))
     ttk.Entry(left, textvariable=ruler_var, width=10).pack(anchor='w', pady=2)
     ttk.Label(left, text='Измерьте штангенциркулем на готовом листе.\nПо умолчанию 100 мм.', foreground='#555').pack(anchor='w')
+
+    # --- калибровка сканера: поправки по осям
+    cal_var = tk.StringVar()
+    ttk.Label(left, textvariable=cal_var, foreground='#555').pack(anchor='w', pady=(12, 0))
+    calb = ttk.Frame(left); calb.pack(anchor='w', pady=2)
+
+    def refresh_cal():
+        cal_var.set('Калибровка сканера: X=%.4f  Y=%.4f' % (st.get('scanner_sx', 1.0), st.get('scanner_sy', 1.0)))
+
+    def reset_cal():
+        st['scanner_sx'] = 1.0; st['scanner_sy'] = 1.0
+        save_settings(st); refresh_cal()
+
+    def open_cal_dialog():
+        import scan2dxf_fix as FX
+        win = tk.Toplevel(root)
+        win.title('Калибровка сканера X/Y'); win.transient(root)
+        win.update_idletasks(); win.wait_visibility(); win.grab_set()
+        frm = ttk.Frame(win, padding=12); frm.pack(fill='both', expand=True)
+        ttk.Label(frm, wraplength=440, justify='left', foreground='#333', text=(
+            'Отсканируйте деталь и преобразуйте её. Затем измерьте штангенциркулем один горизонтальный (X) '
+            'и один вертикальный (Y) размер: на готовом DXF и на самой детали. Программа посчитает поправки '
+            'сканера; они применятся к следующим сканам.')).pack(anchor='w')
+        ttk.Label(frm, text='Поворот последнего скана: %d°' % int(state.get('last_rot_deg', 0)),
+                  foreground='#555').pack(anchor='w', pady=(4, 8))
+        fields = [('dxf_x', 'DXF по X (мм)'), ('real_x', 'Реал по X (мм)'), ('dxf_y', 'DXF по Y (мм)'), ('real_y', 'Реал по Y (мм)')]
+        vars_ = {}
+        for key, title in fields:
+            row = ttk.Frame(frm); row.pack(fill='x', pady=1)
+            ttk.Label(row, text=title, width=18).pack(side='left')
+            vars_[key] = tk.StringVar()
+            ttk.Entry(row, textvariable=vars_[key], width=12).pack(side='left')
+
+        def num(text):
+            try: return float(str(text).strip().replace(',', '.'))
+            except ValueError: return None
+
+        def apply_cal():
+            vals = {k: num(v.get()) for k, v in vars_.items()}
+            if any(v is None for v in vals.values()):
+                messagebox.showerror('Калибровка сканера', 'Введите все четыре размера числами в миллиметрах, например 100 или 99,5.', parent=win); return
+            try:
+                sx, sy = FX.compute_scanner_scales(vals['dxf_x'], vals['real_x'], vals['dxf_y'], vals['real_y'],
+                                                   cur_sx=st.get('scanner_sx', 1.0), cur_sy=st.get('scanner_sy', 1.0),
+                                                   rot_deg=state.get('last_rot_deg', 0))
+            except FX.FixError as e:
+                messagebox.showerror('Калибровка сканера', str(e), parent=win); return
+            st['scanner_sx'] = sx; st['scanner_sy'] = sy
+            save_settings(st); refresh_cal()
+            messagebox.showinfo('Калибровка сканера', 'Сохранено: X=%.4f  Y=%.4f. Преобразуйте сканы заново.' % (sx, sy), parent=win)
+            win.destroy()
+
+        cb = ttk.Frame(frm); cb.pack(fill='x', pady=(10, 0))
+        ttk.Button(cb, text='Применить', command=apply_cal).pack(side='right')
+        ttk.Button(cb, text='Отмена', command=win.destroy).pack(side='right', padx=(0, 6))
+
+    ttk.Button(calb, text='Калибровка X/Y…', command=open_cal_dialog).pack(side='left')
+    ttk.Button(calb, text='Сброс', command=reset_cal).pack(side='left', padx=4)
+    refresh_cal()
 
     # --- 3. тип скана
     ttk.Label(left, text='3. Тип скана', font=('', 11, 'bold')).pack(anchor='w', pady=(12, 0))
@@ -513,6 +602,7 @@ def run_gui(initial_files=()):
                     status_var.set('Обрабатываю %d из %d: %s. Обычно от 30 секунд до нескольких минут.' % (i + 1, state['n'], os.path.basename(payload)))
                 elif kind == 'done':
                     results.append(payload)
+                    state['last_rot_deg'] = int(payload.get('rot_deg') or 0)
                     rl.insert('end', '%s  —  %s' % (payload['name'], LEVEL_TITLE[payload['level']]))
                     rl.itemconfig('end', background=LEVEL_BG[payload['level']])
                     rl.selection_clear(0, 'end'); rl.selection_set('end'); show()
