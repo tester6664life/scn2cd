@@ -572,6 +572,43 @@ def blend_half_pts(pts, mirror_pts, mirror_dense, gate=1.5):
             if dd_ < gate: out[i_] = (out[i_] + mirror_dense[jj]) / 2; res.append(dd_)
     return out, (float(np.median(res)) if res else 0.0)
 
+SLIVER_NECK_MM = 0.70; SLIVER_PATH_MM = 1.50; SLIVER_DEPTH_MM = 1.20
+SLIVER_ASPECT = 0.35; SLIVER_FLANK_DEG = 25.0
+
+def sliver_clean(P, neck=SLIVER_NECK_MM, min_path=SLIVER_PATH_MM, min_depth=SLIVER_DEPTH_MM,
+                 max_aspect=SLIVER_ASPECT, max_flank=SLIVER_FLANK_DEG):
+    """Collapse scratch-induced needles that leave a wall and return to it.
+    A needle has a narrow base (<= neck), a long and deep excursion, and its flanking walls
+    continue in nearly the same direction.  A real sharp corner has a base that is wide
+    relative to its depth and/or flanking walls at a large angle, so it is kept."""
+    Q = np.asarray(P, float); removed = 0
+    P0 = Q[0].copy() if len(Q) else None
+    while len(Q) >= 6:
+        m = len(Q); hit = False
+        for i in range(m):
+            R = np.roll(Q, -i, axis=0)
+            seg = np.hypot(*np.diff(np.r_[R, R[:1]], axis=0).T); cum = np.r_[0, np.cumsum(seg)]
+            for j in range(2, m - 1):
+                if cum[j] > 12.0: break
+                if cum[j] < min_path: continue
+                v = R[j] - R[0]; ch = float(np.hypot(*v))
+                if ch > neck: continue
+                sub = R[:j + 1]; Lv = float(np.hypot(*v))
+                depth = float(np.max(np.hypot(*(sub - R[0]).T))) if Lv < 1e-9 else float(np.max(np.abs((sub - R[0]) @ np.array([-v[1], v[0]]) / Lv)))
+                if depth < min_depth or ch / depth > max_aspect: continue
+                din = R[0] - R[-1]; dout = R[j + 1] - R[j]
+                if np.hypot(*din) < 1e-9 or np.hypot(*dout) < 1e-9: continue
+                ang = math.degrees(math.acos(float(np.clip(din @ dout / (np.hypot(*din) * np.hypot(*dout)), -1, 1))))
+                if ang > max_flank: continue
+                Q = np.vstack([[0.5 * (R[0] + R[j])], R[j + 1:]])
+                removed += 1; hit = True; break
+            if hit: break
+        if not hit: break
+    if P0 is not None and len(Q):
+        k0 = np.where(np.all(np.abs(Q - P0) < 1e-9, axis=1))[0]
+        if len(k0): Q = np.roll(Q, -int(k0[0]), axis=0)
+    return Q, removed
+
 def inner_edge_offset(g, pxc, SC, X0, M, minL_mm=12.0):
     """Median offset (mm, + = away from the part) of the half-max crossing on the part side of the burnt line,
     measured against the pixel contour pxc along local normals of its long straight stretches. None if unreliable."""
@@ -1581,6 +1618,9 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
             newP.extend(list(ap[1:-1])); nfix += 1
         if nfix:
             fc['poly'] = np.array(newP); say('face %d: %d edges re-traced from the measured contour (deviation > %.2f mm)' % (fc['id'], nfix, FID))
+    for fc in faces:
+        fc['poly'], ns = sliver_clean(fc['poly'])
+        if ns: say('face %d: %d needle/sliver(s) removed' % (fc['id'], ns))
     # ---------- holes: smooth, texture-free regions inside parts (through windows) ----------
     gf = g.astype(np.float32); hp = gf - cv2.GaussianBlur(gf, (0, 0), 2.0); en = np.sqrt(cv2.blur(hp * hp, (21, 21)))
     hm = (en < 1.4).astype(np.uint8); hm = cv2.morphologyEx(hm, cv2.MORPH_OPEN, np.ones((11, 11), np.uint8))
