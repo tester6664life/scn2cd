@@ -572,6 +572,36 @@ def inner_edge_offset(g, pxc, SC, X0, M, minL_mm=12.0):
     if abs(x) > 0.45: return None
     return x
 
+def simplify_contour(P, kc, kp, simp, csimp):
+    """Douglas-Peucker with a separate tolerance for smooth-curve vertices.
+    kc marks vertices that belong to a fitted curve (C), kp marks raw keypoints (hard splits).
+    Straight runs keep `simp` (crisp corners, sparse vertices); curve runs use `csimp` so a
+    spline is not flattened into coarse chords."""
+    P = np.asarray(P, float); kc = np.asarray(kc, bool); kp = np.asarray(kp, bool)
+    if len(P) <= 8: return P
+    def dp(Q, eps):
+        if eps <= 0 or len(Q) <= 2: return np.asarray(Q, float)
+        return cv2.approxPolyDP(np.asarray(Q, np.float32).reshape(-1, 1, 2), eps, False).reshape(-1, 2).astype(float)
+    def mixed(seg, kseg):
+        cuts = [0] + [i for i in range(1, len(kseg)) if bool(kseg[i]) != bool(kseg[i - 1])] + [len(kseg) - 1]
+        out = [seg[0]]
+        for a, b in zip(cuts[:-1], cuts[1:]): out.extend(dp(seg[a:b + 1], csimp if kseg[a] else simp)[1:])
+        return np.array(out)
+    if kp.any():
+        idx = list(np.nonzero(kp)[0]); out = []
+        for q in range(len(idx)):
+            i0, i1 = idx[q], idx[(q + 1) % len(idx)]
+            seg = P[i0:i1 + 1] if i1 > i0 else np.r_[P[i0:], P[:i1 + 1]]
+            kseg = kc[i0:i1 + 1] if i1 > i0 else np.r_[kc[i0:], kc[:i1 + 1]]
+            out += list(mixed(seg, kseg)[:-1])
+        return np.array(out)
+    if kc.any() and not kc.all():
+        s0 = int(np.argmax(kc[1:] != kc[:-1])) + 1
+        P2 = np.r_[P[s0:], P[:s0 + 1]]; K2 = np.r_[kc[s0:], kc[:s0 + 1]]
+        return mixed(P2, K2)[:-1]
+    eps = csimp if kc.all() else simp
+    return cv2.approxPolyDP(P.astype(np.float32).reshape(-1, 1, 2), eps, True).reshape(-1, 2).astype(float)
+
 def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
     A = pickle.load(open(out + '/A.pkl', 'rb'))
     SC = A['SC']; lab = A['lab']; Y0 = A['Y0']; faces0 = A['faces']
@@ -1279,33 +1309,27 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
                         p = q_; A_['ext_e'] = True; B_['ext_s'] = True
             else: p = raw.copy()
             nodes.append(p)
-        poly = []; kp = []
+        poly = []; kp = []; kc = []
         for k in range(m):
             a, b = nodes[k], nodes[(k + 1) % m]; B_ = it[k]
             if B_['t'] == 'S':
-                poly.append(a); kp.append(bool(B_.get('raw')) or bool(it[k - 1].get('raw')))
+                poly.append(a); kp.append(bool(B_.get('raw')) or bool(it[k - 1].get('raw'))); kc.append(False)
             else:
                 xy = B_['cxy']
                 s3 = np.r_[0, np.cumsum(np.hypot(*np.diff(xy, axis=0).T))]; w0 = np.exp(-s3 / B_.get('wl_s', 1.5))[:, None]; w1 = np.exp(-(s3[-1] - s3) / B_.get('wl_e', 1.5))[:, None]
-                if B_.get('ext_s'): w0 = w0 * 0; poly.append(a); kp.append(False)
+                if B_.get('ext_s'): w0 = w0 * 0; poly.append(a); kp.append(False); kc.append(False)
                 if B_.get('ext_e'): w1 = w1 * 0
                 xy = xy + (a - xy[0]) * w0 + (b - xy[-1]) * w1
-                add_ = list(xy if B_.get('ext_e') else xy[:-1]); poly += add_; kp += [False] * len(add_)
+                add_ = list(xy if B_.get('ext_e') else xy[:-1]); poly += add_; kp += [False] * len(add_); kc += [True] * len(add_)
         fc['poly'] = np.array(poly)
         # final cleanup: remove scan wobble / 0.1-0.3 mm jogs on straight and slanted runs; corners, real ledges (>0.35 mm) stay; traced teeth ('raw' pieces) are kept as they are
         SIMP = float(__import__('os').environ.get('SIMP', '0.15'))
-        if SIMP > 0 and len(poly) > 8:
-            P_ = np.array(poly); kp_ = np.array(kp); n0_ = len(P_)
-            def dp_open(Q): return cv2.approxPolyDP(Q.astype(np.float32).reshape(-1, 1, 2), SIMP, False).reshape(-1, 2).astype(float)
-            if kp_.any():
-                idx = list(np.nonzero(kp_)[0]); out_ = []
-                for q in range(len(idx)):
-                    i0, i1 = idx[q], idx[(q + 1) % len(idx)]
-                    seg = P_[i0:i1 + 1] if i1 > i0 else np.r_[P_[i0:], P_[:i1 + 1]]
-                    out_ += list(dp_open(seg)[:-1]) if len(seg) > 2 and not (kp_[i0] and kp_[i1] and len(seg) <= 2) else list(seg[:-1])
-                ap_ = np.array(out_)
-            else: ap_ = cv2.approxPolyDP(P_.astype(np.float32).reshape(-1, 1, 2), SIMP, True).reshape(-1, 2).astype(float)
+        CSIMP = float(__import__('os').environ.get('CURVE_SIMP', '0.03'))
+        if max(SIMP, CSIMP) > 0 and len(poly) > 8:
+            P_ = np.array(poly); kp_ = np.array(kp); kc_ = np.array(kc); n0_ = len(P_)
+            ap_ = simplify_contour(P_, kc_, kp_, SIMP, CSIMP)
             if len(ap_) >= 4: fc['poly'] = ap_; say('face %d: contour simplified %d -> %d vertices (eps %.2f mm)' % (fc['id'], n0_, len(ap_), SIMP))
+            if kc_.any(): say('face %d: smooth curve runs simplified at eps %.2f mm' % (fc['id'], CSIMP))
             # stop-teeth / micro-features: where the raw scan contour leaves the simplified outline by >TOOTH mm over a short stretch, trace the raw contour there (eps 0.10)
             TOOTH = float(__import__('os').environ.get('TOOTH', '0'))
             Craw = np.asarray(fc['C'], float) if TOOTH > 0 and fc.get('C') is not None else None
