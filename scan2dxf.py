@@ -525,7 +525,7 @@ def run(path, out, ruler_mm=100.0, dpi=None, fallback_dpi=None):
 
 
 # ======================= stage B: edge fitting, corners, symmetry, tabs, holes, DXF =======================
-HOLE_Q = float(os.environ.get('HOLE_Q', '0.2')); BAND_F = float(os.environ.get('BAND_F', '0.7'))
+HOLE_Q = float(os.environ.get('HOLE_Q', '0.2')); BAND_F = float(os.environ.get('BAND_F', '0.7'))   # 0.5-0.55 matches set 7 but shrinks set 8 holes; 0.7 is the no-regression compromise
 EPS = 0.30; CLTOL = 0.25; STEP = 0.05
 rep = []
 def say(*a):
@@ -538,6 +538,39 @@ def tls(P):
 def turn(d1, d2):
     return math.degrees(math.atan2(d1[0] * d2[1] - d1[1] * d2[0], d1 @ d2))
 def pct(a, q): return float(np.percentile(a, q))
+
+# Geometry acceptance bands used by stage B.  They are module constants so the unit tests can pin them.
+SLOT_W_MIN = 3.2; SLOT_W_MAX = 4.8          # a laser slot is wider than the nominal 4 mm because of the beam
+MIN_LEDGE_MM = 0.30; MAX_LEDGE_MM = 1.0; MAX_LEDGE_LEN = 2.5
+
+def is_slot_width(w):
+    """True when two opposing walls are close enough to be one laser slot."""
+    return SLOT_W_MIN <= w <= SLOT_W_MAX
+
+def is_stop_ledge(off, plen):
+    """True for a real stop ledge (a deliberate lateral step), not a residual 0.2 mm tracing offset."""
+    return MIN_LEDGE_MM <= abs(off) <= MAX_LEDGE_MM and plen <= MAX_LEDGE_LEN
+
+def band_edge(o, win, pf, Iin, m_, band_f=None):
+    """Index of the caliper edge inside a hole-side brightness profile.
+    A visible far wall gives a dark band; the cut edge sits `band_f` of the way through it."""
+    f = BAND_F if band_f is None else band_f
+    idx = np.where(win & (pf < (Iin + m_) / 2))[0]
+    return int(round(o[idx.min()] + f * (o[idx.max()] - o[idx.min()]))) if len(idx) else 6
+
+def blend_half_pts(pts, mirror_pts, mirror_dense, gate=1.5):
+    """Average one contour half with the mirrored other half wherever the two pair up.
+    Returns the blended half and the median half-to-half residual (mm); blending averages the
+    tracing noise of both halves instead of inheriting the cleaner half's one-sided offset."""
+    Tv = cKDTree(mirror_pts); Tm = cKDTree(mirror_dense); out = np.array(pts, float); res = []
+    for i_ in range(1, len(out) - 1):
+        dv_, jv = Tv.query(out[i_])
+        if dv_ < gate:
+            out[i_] = (out[i_] + mirror_pts[jv]) / 2; res.append(dv_)
+        else:
+            dd_, jj = Tm.query(out[i_])
+            if dd_ < gate: out[i_] = (out[i_] + mirror_dense[jj]) / 2; res.append(dd_)
+    return out, (float(np.median(res)) if res else 0.0)
 
 def inner_edge_offset(g, pxc, SC, X0, M, minL_mm=12.0):
     """Median offset (mm, + = away from the part) of the half-max crossing on the part side of the burnt line,
@@ -979,7 +1012,7 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
                 cL = np.polyfit(a_[iL], l_[iL], 2); cR = np.polyfit(a_[iR], l_[iR], 2)
                 rL = float(np.sqrt(np.mean((np.polyval(cL, a_[iL]) - l_[iL]) ** 2))); rR = float(np.sqrt(np.mean((np.polyval(cR, a_[iR]) - l_[iR]) ** 2)))
                 dl = cR[2] - cL[2]
-                if max(rL, rR) < (0.06 if abs(dl) < 0.3 else 0.08) and 0.20 <= abs(dl) <= 1.0 and abs(cR[1] - cL[1]) < 0.2:
+                if max(rL, rR) < (0.06 if abs(dl) < 0.3 else 0.08) and MIN_LEDGE_MM <= abs(dl) <= MAX_LEDGE_MM and abs(cR[1] - cL[1]) < 0.2:
                     sc_ = abs(dl) / (rL + rR + 0.03)
                     if best_ is None or sc_ > best_[0]: best_ = (sc_, s0, cL[2], cR[2], tau, nu_, q0)
             return best_
@@ -1002,7 +1035,7 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
             off_ = abs(lb - la)
             vv_ = sI['pts'][-1] - sI['pts'][0]; th_ = math.degrees(math.atan2(vv_[1], vv_[0])); tilt_ = abs(((th_ + 90) % 180) - 90) if X == 'V' else abs((th_ % 180) - 90)
             stair_ = (len(walls) == 2 and off_ > 1.0 and sI.get('axis') is None and tilt_ < 5)
-            if not ((0.2 <= off_ <= 1.0 and plen_ <= 2.5) or stair_): continue
+            if not (is_stop_ledge(off_, plen_) or stair_): continue
             want = 'H' if X == 'V' else 'V'; P_ = sI['pts']; mid = float(np.median(P_[:, 1] if want == 'H' else P_[:, 0]))
             sg_ = 1.0 if lb > la else -1.0; dd = np.array([sg_, 0.]) if want == 'H' else np.array([0., sg_]); nout = np.array([dd[1], -dd[0]]) * sgn
             cc = mid + OFF * np.sign(nout[1 if want == 'H' else 0])
@@ -1099,7 +1132,7 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
             A_, B_, C_ = it[k], it[(k + 1) % m], it[(k + 2) % m]
             if all(x['t'] == 'S' and x.get('axis') for x in (A_, B_, C_)) and A_['axis'] == C_['axis'] != B_['axis'] and A_['d'] @ C_['d'] < 0:
                 ax = A_['axis']; w = abs(fc['cl'][ax][C_['cid']]['m'] - fc['cl'][ax][A_['cid']]['m'])
-                if 3.3 <= w <= 4.4: fc['slots'].append((ax, A_['cid'], C_['cid'], w)); allw.append(w)
+                if is_slot_width(w): fc['slots'].append((ax, A_['cid'], C_['cid'], w)); allw.append(w)
     allw = np.array(allw)
     if len(allw):
         best = max(allw, key=lambda c: np.sum(np.abs(allw - c) <= 0.1)); sel = allw[np.abs(allw - best) <= 0.1]; WSLOT = float(np.round(np.median(sel), 2))
@@ -1404,16 +1437,8 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
         out = []; tags = []
         for r in runs:
             if r['side'] == keep_side:
-                pts = r['pts'].copy(); tg = True
-                Mp = mirror_pt(partner[id(r)]['pts'], axis, c); Dm = dense(np.r_[Mp, Mp[::-1][1:-1]], 0.05); Tm = cKDTree(Dm)
-                Tv = cKDTree(Mp); p0s = pts.copy()
-                for i_ in range(1, len(pts) - 1):
-                    l1 = np.hypot(*(pts[i_] - pts[i_ - 1])); l2 = np.hypot(*(pts[i_ + 1] - pts[i_]))
-                    dv_, jv = Tv.query(p0s[i_])
-                    if dv_ < 1.0: pts[i_] = (p0s[i_] + Mp[jv]) / 2      # corner/vertex pairs: true averaging of both halves (no pushing everything to one side)
-                    elif l1 <= 0.8 and l2 <= 0.8:
-                        dd_, jj = Tm.query(pts[i_])
-                        if dd_ < 1.5: pts[i_] = (pts[i_] + Dm[jj]) / 2
+                Mp = mirror_pt(partner[id(r)]['pts'], axis, c); Dm = dense(np.r_[Mp, Mp[::-1][1:-1]], 0.05)
+                pts, _ = blend_half_pts(r['pts'], Mp, Dm); tg = True
             else:
                 pts = mirror_pt(partner[id(r)]['pts'], axis, c); tg = False
                 if np.hypot(*(pts[0] - r['pts'][0])) > np.hypot(*(pts[-1] - r['pts'][0])): pts = pts[::-1]
@@ -1581,8 +1606,7 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
             Iin = np.median(pf[(o >= -int(1.4 * SC)) & (o <= -int(0.8 * SC))]); Wd = np.median(pf[o >= int(1.9 * SC)])
             win = (o >= -int(1.5 * SC)) & (o <= int(1.9 * SC)); m_ = pf[win].min()
             if m_ < Wd - 60:   # shadow band (visible far wall of the hole): caliper edge lies inside it, at BAND_F of its half-depth thickness
-                idx_ = np.where(win & (pf < (Iin + m_) / 2))[0]
-                ed_[side] = int(round(o[idx_.min()] + BAND_F * (o[idx_.max()] - o[idx_.min()]))) if len(idx_) else 6
+                ed_[side] = band_edge(o, win, pf, Iin, m_)
                 continue
             elif m_ < Wd - 25: sel = np.where((o >= -int(1.5 * SC)) & (o <= int(0.8 * SC)) & (pf < Wd - 20))[0]
             elif Iin < Wd - 12: sel = np.where(win & (pf < (Iin + Wd) / 2))[0]
