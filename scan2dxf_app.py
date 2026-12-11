@@ -17,10 +17,12 @@ IMG_EXT = ('.png', '.tif', '.tiff', '.jpg', '.jpeg', '.bmp')
 STD_DPI = (150, 200, 300, 400, 600, 1200)
 
 MODES = [
-    ('auto', 'Автоматически (рекомендуется)'),
-    ('lines', 'Шаблон: деталь обведена выжженной линией'),
-    ('silhouette', 'Детали выдавлены из шаблона (лучше на тёмном фоне)'),
+    ('auto', 'Автоматически'),
+    ('lines', 'Лист с прорезанными деталями'),
+    ('silhouette', 'Отдельные детали (на тёмном фоне)'),
 ]
+MODE_LABELS = {value: label for value, label in MODES}
+MODE_VALUES = {label: value for value, label in MODES}
 
 GREEN, YELLOW, RED = 'green', 'yellow', 'red'
 LEVEL_RANK = {GREEN: 0, YELLOW: 1, RED: 2}
@@ -510,7 +512,7 @@ def preview_png_b64(path, box=(520, 520)):
 # ----------------------------------------------------------------------------------------------------------------
 # окно
 # ----------------------------------------------------------------------------------------------------------------
-def run_gui(initial_files=()):
+def run_gui(initial_files=(), start_mainloop=True):
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
 
@@ -524,10 +526,11 @@ def run_gui(initial_files=()):
     state = dict(busy=False, q=None, photo=None, outdir=st.get('outdir') or '', last_rot_deg=0)
 
     ruler_var = tk.StringVar(value=str(st.get('ruler_mm', '100')))
-    mode_var = tk.StringVar(value=st.get('mode', 'auto'))
+    mode_var = tk.StringVar(value=MODE_LABELS.get(st.get('mode', 'auto'), MODE_LABELS['auto']))
     out_var = tk.StringVar()
-    status_var = tk.StringVar(value='Добавьте сканы и нажмите «Преобразовать».')
+    status_var = tk.StringVar(value='Добавьте сканы и нажмите «Преобразовать в DXF».')
     cal_var = tk.StringVar()
+    badge_var = tk.StringVar()
 
     style = ttk.Style(root)
     style.configure('Card.TLabelframe', padding=(10, 6))
@@ -538,10 +541,22 @@ def run_gui(initial_files=()):
     left = ttk.Frame(root, padding=(12, 10)); left.pack(side='left', fill='y')
     right = ttk.Frame(root, padding=(12, 10)); right.pack(side='left', fill='both', expand=True)
 
-    # --- 1. файлы
-    card1 = ttk.LabelFrame(left, text=' 1. Сканы ', style='Card.TLabelframe'); card1.pack(fill='x')
+    nb = ttk.Notebook(left); nb.pack(fill='both', expand=True)
+    tab_work = ttk.Frame(nb, padding=(2, 6)); tab_settings = ttk.Frame(nb, padding=(2, 6))
+    nb.add(tab_work, text='Работа'); nb.add(tab_settings, text='Настройки')
+
+    # --- вкладка «Работа»: простой линейный сценарий 1 -> 2 -> 3 -> 4
+    card1 = ttk.LabelFrame(tab_work, text=' 1. Сканы ', style='Card.TLabelframe'); card1.pack(fill='x')
     fl = tk.Listbox(card1, width=44, height=6, activestyle='none'); fl.pack(fill='x', pady=(2, 4))
     fb = ttk.Frame(card1); fb.pack(fill='x')
+
+    def refresh_out():
+        if state['outdir']:
+            p = state['outdir'].rstrip('\\/')
+            short = p if len(p) <= 30 else '…' + p[-29:]
+            out_var.set('Папка: ' + short)
+        else:
+            out_var.set('Папка: Рядом со сканом')
 
     def refresh_files():
         fl.delete(0, 'end')
@@ -575,17 +590,46 @@ def run_gui(initial_files=()):
     ttk.Button(fb, text='Папка…', command=pick_folder).pack(side='left', padx=4)
     ttk.Button(fb, text='Очистить', command=clear_files).pack(side='left')
 
-    # --- 2. калибровка сканера: поправки по осям (главный шаг)
-    card2 = ttk.LabelFrame(left, text=' 2. Калибровка сканера (X/Y) ', style='Primary.TLabelframe'); card2.pack(fill='x', pady=(10, 0))
-    cal_lbl = ttk.Label(card2, textvariable=cal_var, wraplength=330); cal_lbl.pack(anchor='w')
-    ttk.Label(card2, wraplength=330, foreground='#777', justify='left',
+    card2 = ttk.LabelFrame(tab_work, text=' 2. Что на скане ', style='Card.TLabelframe'); card2.pack(fill='x', pady=(10, 0))
+    ttk.Combobox(card2, textvariable=mode_var, values=[label for _v, label in MODES],
+                 state='readonly').pack(fill='x')
+
+    card3 = ttk.LabelFrame(tab_work, text=' 3. Куда сохранить ', style='Card.TLabelframe'); card3.pack(fill='x', pady=(10, 0))
+    out_row = ttk.Frame(card3); out_row.pack(fill='x')
+    ttk.Button(out_row, text='Выбрать…', command=lambda: pick_out()).pack(side='right')
+    ttk.Label(out_row, textvariable=out_var, foreground='#555').pack(side='left', fill='x', expand=True, padx=(0, 6))
+
+    def pick_out():
+        d = filedialog.askdirectory(title='Папка для результата')
+        if d: state['outdir'] = d; refresh_out()
+
+    refresh_out()
+
+    card4 = ttk.LabelFrame(tab_work, text=' 4. Запуск ', style='Card.TLabelframe'); card4.pack(fill='x', pady=(10, 0))
+    run_btn = ttk.Button(card4, text='Преобразовать в DXF', style='Primary.TButton')
+    run_btn.pack(fill='x')
+    prog = ttk.Progressbar(card4, mode='indeterminate'); prog.pack(fill='x', pady=(6, 4))
+    ttk.Label(card4, textvariable=status_var, foreground='#333').pack(anchor='w')
+    badge = ttk.Label(tab_work, textvariable=badge_var, foreground='#777', font=('', 9)); badge.pack(anchor='w', pady=(10, 0))
+
+    # --- вкладка «Настройки»: технические параметры
+    card_cal = ttk.LabelFrame(tab_settings, text=' Калибровка сканера (X/Y) ', style='Primary.TLabelframe'); card_cal.pack(fill='x')
+    cal_lbl = ttk.Label(card_cal, textvariable=cal_var, wraplength=330); cal_lbl.pack(anchor='w')
+    ttk.Label(card_cal, wraplength=330, foreground='#777', justify='left',
               text='Сначала измерьте 1-ю деталь по X/Y, либо пропустите — тогда сработают кресты или DPI.').pack(anchor='w', pady=(2, 4))
-    calb = ttk.Frame(card2); calb.pack(fill='x')
+    calb = ttk.Frame(card_cal); calb.pack(fill='x')
 
     def refresh_cal():
         text, ok = format_calibration_status(st.get('scanner_sx', 1.0), st.get('scanner_sy', 1.0))
         cal_var.set(text)
         cal_lbl.configure(foreground='#1b5e20' if ok else '#666', font=('', 10, 'bold') if ok else ('', 10))
+        if ok:
+            badge_var.set('Точная калибровка X/Y активна: X=%.4f  Y=%.4f'
+                          % (st.get('scanner_sx', 1.0), st.get('scanner_sy', 1.0)))
+            badge.configure(foreground='#1b5e20')
+        else:
+            badge_var.set('Сканер: стандартный (уточнить X/Y можно после 1-го скана)')
+            badge.configure(foreground='#777')
 
     def on_calibration_saved(sx, sy):
         st['scanner_sx'] = sx; st['scanner_sy'] = sy
@@ -605,15 +649,17 @@ def run_gui(initial_files=()):
             'Отсканируйте деталь и преобразуйте её. Затем измерьте штангенциркулем один горизонтальный (X) '
             'и один вертикальный (Y) размер: на готовом DXF и на самой детали. Программа посчитает поправки '
             'сканера; они применятся к следующим сканам.')).pack(anchor='w')
-        ttk.Label(frm, text='Поворот последнего скана: %d°' % int(state.get('last_rot_deg', 0)),
-                  foreground='#555').pack(anchor='w', pady=(4, 8))
-        fields = [('dxf_x', 'DXF по X (мм)'), ('real_x', 'Реал по X (мм)'), ('dxf_y', 'DXF по Y (мм)'), ('real_y', 'Реал по Y (мм)')]
+        rot = int(state.get('last_rot_deg', 0))
+        if rot != 0:
+            ttk.Label(frm, text='Поворот последнего скана: %d°' % rot, foreground='#555').pack(anchor='w', pady=(4, 8))
+        fields = [('dxf_x', 'Ширина на чертеже DXF (мм):'), ('real_x', 'Реальная ширина детали (мм):'),
+                  ('dxf_y', 'Высота на чертеже DXF (мм):'), ('real_y', 'Реальная высота детали (мм):')]
         vars_ = {}
         for key, title in fields:
             row = ttk.Frame(frm); row.pack(fill='x', pady=1)
-            ttk.Label(row, text=title, width=18).pack(side='left')
+            ttk.Label(row, text=title).pack(side='left')
             vars_[key] = tk.StringVar()
-            ttk.Entry(row, textvariable=vars_[key], width=12).pack(side='left')
+            ttk.Entry(row, textvariable=vars_[key], width=12).pack(side='right')
 
         def apply_cal():
             vals = {k: parse_mm(v.get()) for k, v in vars_.items()}
@@ -636,20 +682,18 @@ def run_gui(initial_files=()):
 
     ttk.Button(calb, text='Калибровка X/Y…', command=open_cal_dialog).pack(side='left')
     ttk.Button(calb, text='Сброс', command=reset_cal).pack(side='left', padx=4)
-    refresh_cal()
 
-    # --- 3. масштаб листа и режим
-    card3 = ttk.LabelFrame(left, text=' 3. Масштаб листа и режим ', style='Card.TLabelframe'); card3.pack(fill='x', pady=(10, 0))
-    scale_row = ttk.Frame(card3); scale_row.pack(fill='x')
-    ttk.Label(scale_row, text='Кресты (мм):').pack(side='left')
+    card_scale = ttk.LabelFrame(tab_settings, text=' Масштаб по умолчанию ', style='Card.TLabelframe'); card_scale.pack(fill='x', pady=(10, 0))
+    scale_row = ttk.Frame(card_scale); scale_row.pack(fill='x')
+    ttk.Label(scale_row, text='Расстояние между крестами (мм):').pack(side='left')
     ttk.Entry(scale_row, textvariable=ruler_var, width=8).pack(side='left', padx=(6, 0))
 
     dpi_fb_var = tk.BooleanVar(value=bool(st.get('allow_dpi_fallback', True)))
     dpi_mode_var = tk.StringVar(value=FALLBACK_DPI_LABELS.get(st.get('fallback_dpi_mode', 'auto'), 'Авто'))
-    dpi_row = ttk.Frame(card3); dpi_row.pack(fill='x', pady=(4, 2))
-    ttk.Checkbutton(dpi_row, text='Без крестов — по DPI:', variable=dpi_fb_var).pack(side='left')
+    dpi_row = ttk.Frame(card_scale); dpi_row.pack(fill='x', pady=(4, 2))
+    ttk.Checkbutton(dpi_row, text='Если крестов нет — брать масштаб по DPI', variable=dpi_fb_var).pack(anchor='w')
     ttk.Combobox(dpi_row, textvariable=dpi_mode_var, values=('Авто', '600', '300', '1200'), width=6,
-                 state='readonly').pack(side='left', padx=(6, 0))
+                 state='readonly').pack(anchor='w', pady=(2, 0))
 
     def save_dpi_fallback(*_):
         st['allow_dpi_fallback'] = bool(dpi_fb_var.get())
@@ -659,59 +703,28 @@ def run_gui(initial_files=()):
     dpi_fb_var.trace_add('write', save_dpi_fallback)
     dpi_mode_var.trace_add('write', save_dpi_fallback)
 
-    mode_titles = {'auto': 'Авто', 'lines': 'Шаблон (линия)', 'silhouette': 'Россыпь (на тёмном фоне)'}
-    radios = ttk.Frame(card3); radios.pack(fill='x', pady=(4, 0))
-    for val, _txt in MODES:
-        ttk.Radiobutton(radios, text=mode_titles.get(val, val), value=val, variable=mode_var).pack(anchor='w')
-
-    # --- 4. вывод и запуск
-    card4 = ttk.LabelFrame(left, text=' 4. Вывод и запуск ', style='Card.TLabelframe'); card4.pack(fill='x', pady=(10, 0))
-
-    def refresh_out():
-        if state['outdir']:
-            p = state['outdir'].rstrip('\\/')
-            short = p if len(p) <= 24 else '…' + p[-23:]
-            out_var.set('Папка DXF: ' + short)
-        else:
-            out_var.set('Папка DXF: Рядом со сканом')
-
-    def pick_out():
-        d = filedialog.askdirectory(title='Папка для результата')
-        if d: state['outdir'] = d; refresh_out()
-
-    def auto_out():
-        state['outdir'] = ''; refresh_out()
-
-    out_row = ttk.Frame(card4); out_row.pack(fill='x')
-    ttk.Label(out_row, textvariable=out_var, foreground='#555').pack(side='left', fill='x', expand=True)
-    ttk.Button(out_row, text='Выбрать…', command=pick_out).pack(side='left')
-    ttk.Button(out_row, text='Сброс', command=auto_out).pack(side='left', padx=(4, 0))
-    refresh_out()
-
     def show_tips():
         messagebox.showinfo('Подсказка', 'Советы:\n'
                             '• скан 600 dpi, PNG или TIFF;\n'
                             '• автоулучшения в драйвере сканера выключены;\n'
                             '• детали без шаблона кладите на чёрную матовую бумагу.', parent=root)
 
-    run_btn = ttk.Button(card4, text='Преобразовать', style='Primary.TButton')
-    run_btn.pack(fill='x', pady=(10, 4))
-    prog = ttk.Progressbar(card4, mode='indeterminate'); prog.pack(fill='x')
-    ttk.Label(card4, textvariable=status_var, wraplength=330, foreground='#333').pack(anchor='w', pady=(4, 2))
-    foot = ttk.Frame(card4); foot.pack(fill='x')
-    ttk.Button(foot, text='? Подсказка', command=show_tips).pack(side='right')
+    card_help = ttk.LabelFrame(tab_settings, text=' Справка ', style='Card.TLabelframe'); card_help.pack(fill='x', pady=(10, 0))
+    ttk.Button(card_help, text='? Подсказка', command=show_tips).pack(anchor='w')
+
+    refresh_cal()
 
     # --- результаты
     ttk.Label(right, text='Результат', font=('', 11, 'bold')).pack(anchor='w')
-    rl = tk.Listbox(right, height=4, activestyle='none', exportselection=False); rl.pack(fill='x', pady=(2, 6))
+    rl = tk.Listbox(right, height=3, activestyle='none', exportselection=False); rl.pack(fill='x', pady=(2, 6))
     info = tk.Text(right, height=5, wrap='word', state='disabled', relief='flat', background='#f4f4f4'); info.pack(fill='x')
-    rb = ttk.Frame(right); rb.pack(fill='x', pady=(6, 4))
-    btn_fix = ttk.Button(rb, text='Править контур…', style='Primary.TButton')
-    btn_dxf = ttk.Button(rb, text='Открыть DXF'); btn_img = ttk.Button(rb, text='Открыть картинку'); btn_dir = ttk.Button(rb, text='Открыть папку')
-    btn_fix.pack(side='left', padx=(0, 6))
-    for b in (btn_dxf, btn_img, btn_dir): b.pack(side='left', padx=(0, 6))
     pv = ttk.Label(right, text='Здесь будет картинка: красная линия на скане.', anchor='center')
-    pv.pack(fill='both', expand=True, pady=(4, 0))
+    pv.pack(fill='both', expand=True, pady=(6, 6))
+    rb = ttk.Frame(right); rb.pack(fill='x')
+    btn_fix = ttk.Button(rb, text='Править контур и масштаб…', style='Primary.TButton')
+    btn_dxf = ttk.Button(rb, text='Открыть DXF'); btn_dir = ttk.Button(rb, text='Открыть папку')
+    btn_fix.pack(side='left', padx=(0, 6))
+    for b in (btn_dxf, btn_dir): b.pack(side='left', padx=(0, 6))
 
     def set_info(text):
         info.configure(state='normal'); info.delete('1.0', 'end'); info.insert('1.0', text); info.configure(state='disabled')
@@ -732,13 +745,12 @@ def run_gui(initial_files=()):
                 if b64:
                     state['photo'] = tk.PhotoImage(data=b64); pv.configure(image=state['photo'], text='')
             except Exception:
-                pv.configure(image='', text='Не удалось показать картинку. Нажмите «Открыть картинку».')
+                pv.configure(image='', text='Не удалось показать картинку.')
         else:
             pv.configure(image='', text='Картинки нет.')
 
     rl.bind('<<ListboxSelect>>', show)
     btn_dxf.configure(command=lambda: current() and current()['dxf'] and open_path(current()['dxf']))
-    btn_img.configure(command=lambda: current() and current()['overlay'] and open_path(current()['overlay']))
     btn_dir.configure(command=lambda: current() and open_path(current()['outdir']))
 
     def edit_current():
@@ -798,14 +810,15 @@ def run_gui(initial_files=()):
         ruler = parse_ruler(ruler_var.get())
         if ruler is None:
             messagebox.showwarning('Скан → DXF', 'Расстояние между перекрестиями должно быть числом в миллиметрах, например 100 или 99.9.'); return
-        st.update(ruler_mm=ruler_var.get().strip(), mode=mode_var.get(), outdir=state['outdir'],
+        st.update(ruler_mm=ruler_var.get().strip(), mode=MODE_VALUES.get(mode_var.get(), 'auto'), outdir=state['outdir'],
                   allow_dpi_fallback=bool(dpi_fb_var.get()),
                   fallback_dpi_mode=FALLBACK_DPI_VALUES.get(dpi_mode_var.get(), 'auto'))
         save_settings(st)
         del results[:]; rl.delete(0, 'end'); set_info('')
         state['busy'] = True; state['q'] = queue.Queue(); state['n'] = len(files)
         run_btn.configure(state='disabled'); prog.start(12)
-        threading.Thread(target=worker, args=(state['q'], list(files), ruler, mode_var.get()), daemon=True).start()
+        threading.Thread(target=worker, args=(state['q'], list(files), ruler, MODE_VALUES.get(mode_var.get(), 'auto')),
+                         daemon=True).start()
         root.after(200, poll)
 
     run_btn.configure(command=start)
@@ -817,7 +830,9 @@ def run_gui(initial_files=()):
 
     root.protocol('WM_DELETE_WINDOW', on_close)
     if initial_files: add_files(initial_files)
-    root.mainloop()
+    if start_mainloop:
+        root.mainloop()
+    return root
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -868,11 +883,15 @@ def open_editor(master, result, on_calibration_saved=None):
     ttk.Button(g2, text='Следующее сомнительное место  (N)', command=lambda: next_flag()).pack(anchor='w')
     ttk.Label(g2, textvariable=flag_var, foreground='#555').pack(anchor='w', pady=(4, 0))
     g3 = ttk.LabelFrame(bar, text=' Файл и проверка ', padding=6); g3.pack(side='left')
-    ttk.Button(g3, text='Линейка (1 размер)…', command=lambda: start_measure()).pack(anchor='w')
-    ttk.Button(g3, text='Калибр. X/Y', command=lambda: start_calibration()).pack(anchor='w', pady=(4, 0))
+    ttk.Button(g3, text='Калибр. X/Y', command=lambda: start_calibration()).pack(anchor='w')
     ttk.Button(g3, text='Сохранить  (Ctrl+S)', command=lambda: do_save()).pack(anchor='w', pady=(4, 0))
     ttk.Button(g3, text='Показать всё  (F)', command=lambda: fit_view()).pack(anchor='w', pady=(4, 0))
-    hint = ttk.Label(win, textvariable=msg, padding=(10, 6), wraplength=1080, font=('', 11)); hint.pack(fill='x')
+    hint = ttk.Label(win, textvariable=msg, padding=(10, 6), wraplength=980, font=('', 11)); hint.pack(fill='x')
+
+    def fit_hint(ev):
+        hint.configure(wraplength=max(320, int(ev.width) - 40))
+
+    win.bind('<Configure>', fit_hint)
     cv = tk.Canvas(win, background='#ccc', highlightthickness=0); cv.pack(fill='both', expand=True)
     ttk.Label(win, padding=(8, 2), foreground='#666',
               text='Колесо: масштаб.  Перетаскивание: сдвиг.  Красный контур: результат программы.  Зелёное: что получится после правки.  Жёлтые кольца: сомнительные места.').pack(fill='x')
@@ -1113,7 +1132,8 @@ def open_editor(master, result, on_calibration_saved=None):
     refresh_flags(); say(HELLO); win.after(100, fit_view)
     try: win.focus_set()
     except Exception: pass
-    return dict(fx=fx, st=st, handlers=dict(next_flag=next_flag, press=on_press, release=on_release, motion=on_motion, wheel=on_wheel, save=do_save, undo=do_undo, fit=fit_view,
+    return dict(fx=fx, st=st, win=win, hint=hint,
+                handlers=dict(next_flag=next_flag, press=on_press, release=on_release, motion=on_motion, wheel=on_wheel, save=do_save, undo=do_undo, fit=fit_view,
                                             apply=apply_preview, cancel=cancel, measure=start_measure, calibration=start_calibration, mode_var=mode_var, two_var=two_var, now_var=now_var, key=on_key))
 
 def main(argv=None):
