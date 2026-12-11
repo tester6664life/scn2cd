@@ -97,7 +97,7 @@ def test_run_gui_uses_two_tabs_and_calibration_helper():
     source = inspect.getsource(scan2dxf_app.run_gui)
 
     assert 'ttk.Notebook' in source
-    for title in ('Работа', 'Настройки', '1. Сканы', '2. Что на скане', '3. Куда сохранить', '4. Запуск',
+    for title in ('Работа', 'Настройки', '1. Сканы', '2. Режим распознавания', '3. Куда сохранить', '4. Запуск',
                   'Калибровка сканера (X/Y)', 'Масштаб по умолчанию', 'Справка', 'Преобразовать в DXF'):
         assert title in source, title
     assert 'format_calibration_status' in source
@@ -107,7 +107,7 @@ def test_run_gui_uses_two_tabs_and_calibration_helper():
 def test_editor_has_single_calibration_action_and_dynamic_hint():
     source = inspect.getsource(scan2dxf_app.open_editor)
 
-    assert 'Калибр. X/Y' in source
+    assert 'Калибровка X/Y' in source
     assert 'Линейка (1 размер)…' not in source
     assert 'wraplength=max(320' in source
 
