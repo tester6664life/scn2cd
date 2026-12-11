@@ -21,7 +21,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pytest ruff
+      - name: Install Tk and Xvfb
+        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb
       - name: Lint
         run: ruff check .
       - name: Tests
-        run: pytest -q
+        run: xvfb-run -a pytest -q

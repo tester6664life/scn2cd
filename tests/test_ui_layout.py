@@ -25,8 +25,27 @@ PUBLIC_SIGNATURES = {
     'analyse_report': ['report'],
     'traffic_light': ['info', 'mode_used', 'kind'],
     'open_editor': ['master', 'result', 'on_calibration_saved'],
-    'run_gui': ['initial_files'],
+    'run_gui': ['initial_files', 'start_mainloop'],
 }
+
+
+def _live_tk_available():
+    if not os.environ.get('DISPLAY'):
+        return False
+    try:
+        import tkinter  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+live_tk = pytest.mark.skipif(not _live_tk_available(), reason='tkinter or DISPLAY unavailable')
+
+
+def _walk(widget):
+    yield widget
+    for child in widget.winfo_children():
+        yield from _walk(child)
 
 
 def test_calibration_status_for_default_scales():
@@ -74,20 +93,79 @@ def test_gui_functions_import_tkinter_lazily():
         assert 'import tkinter as tk' in source, name
 
 
-def test_run_gui_shows_four_cards_and_uses_calibration_helper():
+def test_run_gui_uses_two_tabs_and_calibration_helper():
     source = inspect.getsource(scan2dxf_app.run_gui)
 
-    for title in ('1. Сканы', '2. Калибровка сканера (X/Y)', '3. Масштаб листа и режим', '4. Вывод и запуск'):
+    assert 'ttk.Notebook' in source
+    for title in ('Работа', 'Настройки', '1. Сканы', '2. Что на скане', '3. Куда сохранить', '4. Запуск',
+                  'Калибровка сканера (X/Y)', 'Масштаб по умолчанию', 'Справка', 'Преобразовать в DXF'):
         assert title in source, title
     assert 'format_calibration_status' in source
+    assert "state='readonly'" in source
 
 
-def test_editor_measure_button_has_distinct_label():
+def test_editor_has_single_calibration_action_and_dynamic_hint():
     source = inspect.getsource(scan2dxf_app.open_editor)
 
-    assert 'Линейка (1 размер)…' in source
-    assert 'Проверить размер…' not in source
+    assert 'Калибр. X/Y' in source
+    assert 'Линейка (1 размер)…' not in source
+    assert 'wraplength=max(320' in source
 
 
 def test_app_compiles_cleanly(tmp_path):
     py_compile.compile(scan2dxf_app.__file__, cfile=str(tmp_path / 'scan2dxf_app.pyc'), doraise=True)
+
+
+@live_tk
+def test_run_gui_builds_two_tabs_live(tmp_path, monkeypatch):
+    import tkinter as tk
+    from tkinter import ttk
+
+    monkeypatch.setattr(scan2dxf_app, 'SETTINGS_FILE', str(tmp_path / 'settings.json'))
+    try:
+        root = scan2dxf_app.run_gui(start_mainloop=False)
+    except tk.TclError as exc:
+        pytest.skip('Tk unavailable: %s' % exc)
+    try:
+        root.update_idletasks()
+        root.update()
+        notebooks = [w for w in _walk(root) if isinstance(w, ttk.Notebook)]
+        assert notebooks, 'no ttk.Notebook found'
+        nb = notebooks[0]
+        assert [nb.tab(i, 'text') for i in range(nb.index('end'))] == ['Работа', 'Настройки']
+    finally:
+        root.destroy()
+
+
+@live_tk
+def test_open_editor_hint_fits_window_live(tmp_path):
+    import numpy as np
+    import tkinter as tk
+
+    import scan2dxf_fix
+
+    square = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]])
+    dxf = tmp_path / 'part.dxf'
+    s2d = tmp_path / 'part.s2d'
+    scan2dxf_fix.write_dxf(str(dxf), ['0', 'SECTION', '2', 'ENTITIES'],
+                           [dict(layer='CUT', pts=square.copy(), closed=True)])
+    with open(s2d, 'wb') as fh:
+        np.savez_compressed(fh, SC=10.0, M=np.eye(2), X0=np.zeros(2), OFF=0.3, SX=1.0, SY=1.0,
+                            bg=np.zeros((4, 4), np.uint8), ids=np.array([0]), c0=square.copy())
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip('Tk unavailable: %s' % exc)
+    win = None
+    try:
+        editor = scan2dxf_app.open_editor(root, dict(name='part', dxf=str(dxf), s2d=str(s2d), rot_deg=0))
+        win, hint = editor['win'], editor['hint']
+        win.update_idletasks()
+        win.update()
+        assert win.winfo_width() > 1
+        assert hint.winfo_width() <= win.winfo_width()
+        assert hint.winfo_rootx() + hint.winfo_width() <= win.winfo_rootx() + win.winfo_width()
+    finally:
+        if win is not None:
+            win.destroy()
+        root.destroy()
