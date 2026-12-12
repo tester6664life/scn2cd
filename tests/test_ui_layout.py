@@ -331,3 +331,57 @@ def test_open_editor_hover_updates_dims_at_real_canvas_coordinates(tmp_path):
         if win is not None:
             win.destroy()
         root.destroy()
+
+
+@live_tk
+def test_open_editor_dims_label_fits_and_has_symmetry_mode_live(tmp_path):
+    import types
+
+    import numpy as np
+    import tkinter as tk
+    from tkinter import ttk
+
+    import scan2dxf_fix
+
+    base = np.array([[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]])
+    th = np.radians(15.0)
+    rect = base @ np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]]).T
+    dxf = tmp_path / 'tilted.dxf'
+    s2d = tmp_path / 'tilted.s2d'
+    scan2dxf_fix.write_dxf(str(dxf), ['0', 'SECTION', '2', 'ENTITIES'],
+                           [dict(layer='CUT', pts=rect.copy(), closed=True)])
+    with open(s2d, 'wb') as fh:
+        np.savez_compressed(fh, SC=10.0, M=np.eye(2), X0=np.zeros(2), OFF=0.3, SX=1.0, SY=1.0,
+                            bg=np.zeros((4, 4), np.uint8), ids=np.array([0]), c0=rect.copy())
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip('Tk unavailable: %s' % exc)
+    win = None
+    try:
+        editor = scan2dxf_app.open_editor(root, dict(name='tilted', dxf=str(dxf), s2d=str(s2d), rot_deg=0))
+        win = editor['win']
+        win.update_idletasks()
+        win.update()
+        editor['handlers']['fit']()
+        win.update()
+
+        st = editor['st']
+        centre = rect.mean(0)
+        px = int(round((centre[0] - st['cx']) * st['z'] + st['w'] / 2))
+        py = int(round((st['cy'] - centre[1]) * st['z'] + st['h'] / 2))
+        editor['handlers']['update_dims'](types.SimpleNamespace(x=px, y=py))
+        win.update_idletasks()
+        win.update()
+
+        text = editor['dims_var'].get()
+        assert '(по осям детали:' in text
+        label = editor['dims_label']
+        assert label.winfo_x() + label.winfo_reqwidth() <= win.winfo_width()
+
+        combos = [w for w in _walk(win) if isinstance(w, ttk.Combobox)]
+        assert any('Симметрия (половина)' in tuple(w.cget('values')) for w in combos)
+    finally:
+        if win is not None:
+            win.destroy()
+        root.destroy()

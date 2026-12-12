@@ -883,8 +883,9 @@ def open_editor(master, result, on_calibration_saved=None):
     win = tk.Toplevel(master); win.title('Правка контура: ' + result['name']); win.geometry('1120x800')
     st = dict(flags=[], cur=None, cx=0.0, cy=0.0, z=2.0, w=900, h=640, pending=None, photo=None, moved=False, press=None, drag=None,
               dirty=bool(saved_ops and fx.ops), job=None, pv=None, await_face=None, measure=False, mm_marks=[], calib=None,
-              ruler=None, ruler_line=None, hover=None)
-    MODES = {'Автоматически': 'auto', 'Прямая': 'line', 'Угол': 'corner', 'Дуга или кривая': 'arc', 'Линейка (замер)': 'ruler'}
+              ruler=None, ruler_line=None, hover=None, sym_axis=None)
+    MODES = {'Автоматически': 'auto', 'Прямая': 'line', 'Угол': 'corner', 'Дуга или кривая': 'arc',
+             'Симметрия (половина)': 'symmetry', 'Линейка (замер)': 'ruler'}
     mode_var = tk.StringVar(value='Автоматически'); two_var = tk.BooleanVar(value=False); now_var = tk.BooleanVar(value=False)
     show_bg = tk.BooleanVar(value=True)
     msg = tk.StringVar(value=''); flag_var = tk.StringVar(value=''); dims_var = tk.StringVar(value=FX.format_part_dims(None))
@@ -893,7 +894,7 @@ def open_editor(master, result, on_calibration_saved=None):
     g1 = ttk.LabelFrame(bar, text=' Исправить: кликните по месту на контуре ', padding=6); g1.pack(side='left', padx=(0, 8))
     r1 = ttk.Frame(g1); r1.pack(fill='x')
     ttk.Label(r1, text='Что исправлять:').pack(side='left')
-    cb = ttk.Combobox(r1, textvariable=mode_var, values=list(MODES), state='readonly', width=16); cb.pack(side='left', padx=(4, 10))
+    cb = ttk.Combobox(r1, textvariable=mode_var, values=list(MODES), state='readonly', width=20); cb.pack(side='left', padx=(4, 10))
     cb.bind('<<ComboboxSelected>>', lambda e: recompute())
     ttk.Checkbutton(r1, text='Участок двумя кликами', variable=two_var, command=lambda: reset_pending()).pack(side='left', padx=2)
     ttk.Checkbutton(r1, text='Применять сразу', variable=now_var).pack(side='left', padx=6)
@@ -918,9 +919,16 @@ def open_editor(master, result, on_calibration_saved=None):
     win.bind('<Configure>', fit_hint)
     cv = tk.Canvas(win, background='#ccc', highlightthickness=0); cv.pack(fill='both', expand=True)
     status = ttk.Frame(win, padding=(8, 2)); status.pack(fill='x')
-    ttk.Label(status, foreground='#666', text='Колесо: масштаб.  Перетаскивание: сдвиг.  Красный контур: результат программы.  Зелёное: что получится после правки.  Жёлтые кольца: участки для проверки.').pack(side='left', fill='x', expand=True)
     dims_label = ttk.Label(status, textvariable=dims_var, foreground='#0d47a1', font=('', 10, 'bold'), anchor='e', justify='right')
-    dims_label.pack(side='right', padx=(8, 0))
+    dims_label.pack(side='right', padx=(8, 8))
+    status_hint = ttk.Label(status, foreground='#666', wraplength=560,
+                            text='Колесо: масштаб · Перетаскивание: сдвиг · Красный: итог · Жёлтые: проверить')
+    status_hint.pack(side='left', fill='x', expand=True)
+
+    def fit_status(ev):
+        status_hint.configure(wraplength=max(240, int(ev.width) - dims_label.winfo_reqwidth() - 32))
+
+    status.bind('<Configure>', fit_status)
 
     def say(text, bad=False):
         msg.set(text); hint.configure(foreground='#b00020' if bad else '#1b5e20')
@@ -934,12 +942,27 @@ def open_editor(master, result, on_calibration_saved=None):
         st['cur'] = None; flag_var.set('Участков для проверки: %d' % len(st['flags']) if st['flags'] else 'Участков для проверки нет')
 
     def reset_pending():
-        st['pending'] = None; st['pv'] = None; st['await_face'] = None; redraw()
+        st['pending'] = None; st['pv'] = None; st['await_face'] = None; st['sym_axis'] = None; redraw()
 
     def mode_now(): return MODES.get(mode_var.get(), 'auto')
 
+    def show_symmetry_preview(p, axis=None):
+        """показать отражение половины детали; ничего не меняет в чертеже"""
+        try:
+            res = fx.fix_symmetry(p, axis=axis, preview=True)
+        except FX.SharedLine as e:
+            st['await_face'] = (p, None); st['pv'] = None; say(str(e), True); return False
+        except FX.FixError as e:
+            st['pv'] = None; say(str(e), True); return False
+        so, sn = fx.diff_segments(res['old'], res['new'])
+        st['pv'] = dict(p1=p, p2=None, kind='symmetry', segs=dict(old=so, new=sn), text=res['text'], axis=res['axis'])
+        say('Симметрия (половина): %s  Enter — применить. Esc или клик в другое место — отменить.' % res['text'])
+        return True
+
     def show_preview(p1, p2=None):
         """посчитать и показать, что получится; ничего не меняет в чертеже"""
+        if mode_now() == 'symmetry':
+            return show_symmetry_preview(p1)
         try:
             kind, text, k, old, new = fx.preview(p1, p2, mode_now())
         except FX.SharedLine as e:
@@ -961,7 +984,12 @@ def open_editor(master, result, on_calibration_saved=None):
         else:
             st['ruler'] = None; st['ruler_line'] = None
             pv = st['pv']
-            if pv is not None: show_preview(pv['p1'], pv['p2']); redraw()
+            if pv is not None:
+                if mode_now() == 'symmetry':
+                    show_symmetry_preview(pv['p1'], pv.get('axis') if pv.get('kind') == 'symmetry' else None)
+                else:
+                    show_preview(pv['p1'], pv['p2'])
+                redraw()
         try: win.focus_set()
         except Exception: pass
 
@@ -969,7 +997,10 @@ def open_editor(master, result, on_calibration_saved=None):
         pv = st['pv']
         if pv is None: say('Сначала кликните по месту, которое нужно исправить.', True); return
         try:
-            kind, text = fx.fix_auto(pv['p1'], pv['p2'], mode_now())
+            if pv.get('kind') == 'symmetry':
+                kind, text = 'symmetry', fx.fix_symmetry(pv['p1'], axis=pv.get('axis'))
+            else:
+                kind, text = fx.fix_auto(pv['p1'], pv['p2'], mode_now())
         except FX.FixError as e:
             st['pv'] = None; say(str(e), True); redraw(); return
         st['pv'] = None; st['dirty'] = True; refresh_flags(); say('Готово. %s Для отмены нажмите Z.' % text); redraw(); refresh_dims()
@@ -977,7 +1008,7 @@ def open_editor(master, result, on_calibration_saved=None):
     def cancel():
         if st['measure']: st['measure'] = False; st['mm_marks'] = []
         st['calib'] = None; st['ruler'] = None; st['ruler_line'] = None
-        st['pending'] = None; st['pv'] = None; st['await_face'] = None; say(HELLO); redraw()
+        st['pending'] = None; st['pv'] = None; st['await_face'] = None; st['sym_axis'] = None; say(HELLO); redraw()
 
     def next_flag():
         if not st['flags']: say('Программа не нашла участков, где контур заметно расходится со сканом.'); return
@@ -1131,6 +1162,27 @@ def open_editor(master, result, on_calibration_saved=None):
         if st['moved']:
             st['cx'] = cx0 - (ev.x - x0) / st['z']; st['cy'] = cy0 + (ev.y - y0) / st['z']; later()
 
+    def symmetry_click(p):
+        """Симметрия: один клик — авто-ось; с «Участок двумя кликами» — 2 клика ось, 3-й сторона для сохранения."""
+        if two_var.get():
+            if st.get('sym_axis') is not None:
+                axis, st['sym_axis'] = st['sym_axis'], None
+                st['pending'] = None
+                if show_symmetry_preview(p, axis) and now_var.get(): apply_preview()
+                return
+            if st['pending'] is None:
+                st['pending'] = p; st['sym_axis'] = None; st['pv'] = None; st['mm_marks'] = [p]
+                say('Симметрия: кликните вторую точку оси симметрии.')
+                return
+            a, st['pending'] = st['pending'], None
+            d = np.asarray(p, float) - np.asarray(a, float); L = float(np.hypot(*d))
+            if L < 1.0:
+                say('Ось симметрии слишком короткая: кликните две точки подальше друг от друга.', True); return
+            st['sym_axis'] = (np.asarray(a, float).copy(), d / L); st['mm_marks'] = [a, p]
+            say('Ось симметрии задана. Кликните половину, которую оставить: её отразят на другую сторону.')
+            return
+        if show_symmetry_preview(p) and now_var.get(): apply_preview()
+
     def on_release(ev):
         st['drag'] = None
         p = to_mm(ev); st['hover'] = p
@@ -1141,6 +1193,7 @@ def open_editor(master, result, on_calibration_saved=None):
                 if st['pending'] is None: st['pending'] = p; st['mm_marks'] = []; say('Теперь кликните на втором крае.')
                 else: a, st['pending'] = st['pending'], None; do_measure(a, p)
             elif mode_now() == 'ruler': ruler_click(p)
+            elif mode_now() == 'symmetry': symmetry_click(p)
             elif st['await_face'] is not None:
                 p1, p2 = st['await_face']; k = fx.select_face_at(p)
                 if k is None: say('Кликните внутри контура нужной детали.', True)
