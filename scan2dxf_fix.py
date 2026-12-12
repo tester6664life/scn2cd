@@ -172,6 +172,161 @@ def is_simple(P):
 def rnd(P): return np.round(np.asarray(P, float) / STEP) * STEP
 
 
+def _polygon_centroid(P):
+    """Центр площади многоугольника (не среднее вершин: у плотных участков контура среднее смещается)."""
+    P = np.asarray(P, float)
+    x, y = P[:, 0], P[:, 1]
+    x1, y1 = np.roll(x, -1), np.roll(y, -1)
+    cr = x * y1 - x1 * y
+    a = 0.5 * float(cr.sum())
+    if abs(a) < 1e-9:
+        return P.mean(0)
+    return np.array([float(((x + x1) * cr).sum()), float(((y + y1) * cr).sum())]) / (6.0 * a)
+
+
+def _reflect_across(P, o, u):
+    """Отразить точки P через прямую (o, u)."""
+    V = np.asarray(P, float) - o
+    along = (V @ u)[:, None] * u
+    return o + 2.0 * along - V
+
+
+def _signed_side(pt, o, u):
+    """Знак стороны точки относительно прямой (o, u): >0 слева от направления u."""
+    q = np.asarray(pt, float) - o
+    return float(u[0] * q[1] - u[1] * q[0])
+
+
+def _axis_score(tree, P, o, u):
+    """Насколько контур симметричен относительно прямой: среднее расстояние отражённых точек до исходных."""
+    d, _ = tree.query(_reflect_across(P, o, u))
+    return float(np.mean(d))
+
+
+def _sample_polygon(P, step=0.5):
+    """Точки вдоль рёбер: вершины разрежены, и расстояние «вершина-вершина» врёт об осях симметрии."""
+    P = np.asarray(P, float); out = []
+    for i in range(len(P)):
+        a, b = P[i], P[(i + 1) % len(P)]; L = float(np.hypot(*(b - a)))
+        k = max(1, int(math.ceil(L / step)))
+        out.extend(a + (b - a) * (j / k) for j in range(k))
+    return np.asarray(out, float)
+
+
+def find_symmetry_axis(pts):
+    """Ось симметрии многоугольника: (точка на оси, единичное направление).
+    Кандидаты — главные оси PCA и рёбра выпуклой оболочки; смещение и наклон уточняются сеткой ±2 мм, ±2°."""
+    from scipy.spatial import cKDTree
+    P = np.asarray(pts, float)
+    if len(P) < 3:
+        raise FixError('Контур слишком короткий, чтобы искать ось симметрии.')
+    o0 = _polygon_centroid(P)
+    S = _sample_polygon(P)
+    if len(S) > 2500:
+        S = S[::int(math.ceil(len(S) / 2500.0))]
+    tree = cKDTree(S)
+    dirs = []
+    try:
+        w, V = np.linalg.eigh(np.cov((S - o0).T))
+        for j in np.argsort(w)[::-1]:
+            v = np.asarray(V[:, j], float); n = float(np.hypot(*v))
+            if n > 1e-9: dirs.append(v / n)
+    except np.linalg.LinAlgError:
+        pass
+    H = _convex_hull(P)
+    for i in range(len(H)):
+        e = H[(i + 1) % len(H)] - H[i]; n = float(np.hypot(*e))
+        if n > 1e-9: dirs.append(e / n)
+    uniq = []
+    for u in dirs:
+        if all(abs(u[0] * v[1] - u[1] * v[0]) > math.sin(math.radians(1.0)) for v in uniq): uniq.append(u)
+    if not uniq:
+        uniq = [np.array([1.0, 0.0]), np.array([0.0, 1.0])]
+    if len(uniq) > 10:                                  # у гладкого контура рёбер оболочки много: оставляем PCA и выборку
+        idx = np.linspace(2, len(uniq) - 1, 6).round().astype(int)
+        uniq = uniq[:2] + [uniq[i] for i in sorted(set(idx))]
+
+    def rotated(u, deg):
+        th = math.radians(deg); c, s = math.cos(th), math.sin(th)
+        return np.array([c * u[0] - s * u[1], s * u[0] + c * u[1]])
+
+    best = (float('inf'), o0, uniq[0])
+    for u in uniq:
+        for deg in np.arange(-2.0, 2.0 + 1e-9, 0.5):
+            v = rotated(u, deg); nv = np.array([-v[1], v[0]])
+            for off in np.arange(-2.0, 2.0 + 1e-9, 0.5):
+                o = o0 + nv * off
+                sc = _axis_score(tree, S, o, v)
+                if sc < best[0]: best = (sc, o, v)
+    sc, o, u = best
+    for deg in np.arange(-0.5, 0.5 + 1e-9, 0.1):
+        v = rotated(u, deg); nv = np.array([-v[1], v[0]])
+        for off in np.arange(-0.5, 0.5 + 1e-9, 0.1):
+            o2 = o + nv * off
+            s2 = _axis_score(tree, S, o2, v)
+            if s2 < sc: sc, o, u = s2, o2, v
+    for deg in np.arange(-0.1, 0.1 + 1e-9, 0.02):
+        v = rotated(u, deg); nv = np.array([-v[1], v[0]])
+        for off in np.arange(-0.1, 0.1 + 1e-9, 0.02):
+            o2 = o + nv * off
+            s2 = _axis_score(tree, S, o2, v)
+            if s2 < sc: sc, o, u = s2, o2, v
+    return o, u
+
+
+def mirror_polygon_half(pts, keep_pt, axis_origin, axis_dir):
+    """Отражённый контур: половина со стороны keep_pt остаётся, вторая заменяется её отражением через ось."""
+    P = np.asarray(pts, float)
+    o = np.asarray(axis_origin, float); u = np.asarray(axis_dir, float)
+    nu = float(np.hypot(*u))
+    if nu < 1e-12:
+        raise FixError('Ось симметрии задана неверно.')
+    u = u / nu
+    n = len(P)
+    if n < 3:
+        raise FixError('Контур слишком короткий.')
+    s = u[0] * (P[:, 1] - o[1]) - u[1] * (P[:, 0] - o[0])
+    eps = 1e-9
+    crossings = []
+    for i in range(n):
+        j = (i + 1) % n; sa, sb = s[i], s[j]
+        if abs(sa) <= eps and abs(sb) <= eps:
+            continue
+        if abs(sa) <= eps:
+            if s[i - 1] * sb < 0: crossings.append((i - 1, 1.0, P[i].copy()))
+            continue
+        if abs(sb) <= eps:
+            continue
+        if sa * sb < 0:
+            t = sa / (sa - sb)
+            crossings.append((i, float(t), P[i] + t * (P[j] - P[i])))
+    uniq = []
+    for e, t, q in crossings:
+        if all(np.hypot(*(q - r[2])) > 1e-6 for r in uniq): uniq.append((e, t, q))
+    if len(uniq) != 2:
+        raise FixError('Ось симметрии должна пересекать контур ровно в 2 точках')
+    (e1, _, A), (e2, _, B) = uniq
+
+    def chain(ea, eb, qa, qb):
+        return [qa] + [P[(ea + 1 + j) % n] for j in range((eb - ea) % n)] + [qb]
+
+    c1 = np.asarray(chain(e1, e2, A, B), float)
+    c2 = np.asarray(chain(e2, e1, B, A), float)
+    keep_side = _signed_side(keep_pt, o, u)
+    kept = c1 if _signed_side(c1.mean(0), o, u) * keep_side >= 0 else c2
+    mir = _reflect_across(kept, o, u)[::-1]
+    out = []
+    for q in np.vstack([kept, mir[1:-1]]):
+        if not out or np.hypot(*(q - out[-1])) > 1e-4: out.append(q)
+    if len(out) > 1 and np.hypot(*(out[0] - out[-1])) <= 1e-4: out.pop()
+    new = np.asarray(out, float)
+    if len(new) < 3:
+        raise FixError('После отражения контур получился слишком коротким.')
+    if not is_simple(new):
+        raise FixError('Контур стал бы самопересекающимся. Правка не применена.')
+    return new
+
+
 def _op_factors(op):
     """(fx, fy) из записи масштаба: новый формат {'fx','fy'}, старый {'f': f} или {'f': [fx, fy]}."""
     if 'fx' in op: fx = float(op['fx']); return fx, float(op.get('fy', fx))
@@ -625,6 +780,48 @@ class Fixer:
         self.undo()
         return kind, msg, k, old, new
 
+    def _cut_at(self, pt, tol_mm=3.0):
+        """Индекс CUT-сущности под точкой: та же деталь, которую выбрал бы inspect_at (наименьшая по площади)."""
+        p = np.asarray(pt, float); best = None
+        for i, k in enumerate(self.cut):
+            P = self.ents[k]['pts']
+            if inside(p, P):
+                area = abs(float(np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1]))) * 0.5
+                if best is None or area < best[0]: best = (area, i, k)
+        if best is None:
+            for i, k in enumerate(self.cut):
+                d = self._poly_dist(p, self.ents[k]['pts'])
+                if d <= tol_mm and (best is None or d < best[0]): best = (d, i, k)
+        return None if best is None else best[2]
+
+    def fix_symmetry(self, keep_pt, axis=None, preview=False):
+        """Отзеркалить половину детали: сторона keep_pt остаётся, вторая заменяется её отражением.
+        axis=(точка, направление) или None — тогда ось ищется автоматически. -> сообщение
+        (preview=True -> dict с новым контуром, состояние не меняется)."""
+        keep_pt = np.asarray(keep_pt, float)
+        if self.inspect_at(keep_pt) is None:
+            raise FixError('Рядом с этим местом нет контура детали. Кликните внутри детали.')
+        k = self._cut_at(keep_pt)
+        if k is None:
+            raise FixError('Не нашёл контур детали для отражения.')
+        old = self.ents[k]['pts'].copy()
+        if axis is None:
+            o, u = find_symmetry_axis(old)
+        else:
+            o = np.asarray(axis[0], float); u = np.asarray(axis[1], float)
+            nu = float(np.hypot(*u))
+            if nu < 1e-12:
+                raise FixError('Ось симметрии задана неверно.')
+            u = u / nu
+        new = mirror_polygon_half(old, keep_pt, o, u)
+        text = 'Симметрия: отражена половина, вершин %d → %d.' % (len(old), len(new))
+        if preview:
+            return dict(kind='symmetry', text=text, k=k, old=old, new=new, axis=(o, u))
+        self.ents[k]['pts'] = new
+        self._push_undo(k, old, dict(type='symmetry', keep=[float(x) for x in keep_pt],
+                                     axis=[[float(o[0]), float(o[1])], [float(u[0]), float(u[1])]]))
+        return text
+
     @staticmethod
     def diff_segments(old, new):
         """рёбра, которых нет в другом многоугольнике: (убранные старые, новые)"""
@@ -771,6 +968,7 @@ class Fixer:
                 if op['type'] == 'line': self.fix_line(op['p1'], op['p2'])
                 elif op['type'] == 'corner': self.fix_corner(op['p'])
                 elif op['type'] == 'arc': self.fix_arc(op['p1'], op.get('p2'))
+                elif op['type'] == 'symmetry': self.fix_symmetry(op['keep'], op.get('axis'))
                 elif op['type'] == 'scale': self.scale(*_op_factors(op))
                 ok += 1
             except FixError:
