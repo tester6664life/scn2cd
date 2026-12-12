@@ -27,7 +27,7 @@ MODE_VALUES = {label: value for value, label in MODES}
 GREEN, YELLOW, RED = 'green', 'yellow', 'red'
 LEVEL_RANK = {GREEN: 0, YELLOW: 1, RED: 2}
 LEVEL_BG = {GREEN: '#d8f3d8', YELLOW: '#fff1bf', RED: '#f8d0d0'}
-LEVEL_TITLE = {GREEN: 'Готово', YELLOW: 'Готово, но проверьте глазами', RED: 'Не получилось'}
+LEVEL_TITLE = {GREEN: 'Готово', YELLOW: 'Готово — рекомендуется проверка', RED: 'Ошибка'}
 
 
 def _engine():
@@ -120,9 +120,9 @@ def resolve_scan_axes(scanner_sx, scanner_sy, rot_deg=0):
 
 
 def resolve_fallback_dpi(allow_fallback, fallback_mode, img_dpi, rescaled_to_600=False):
-    """DPI для режима «без крестов» или None, если режим выключен.
+    """DPI для режима «без перекрестий» или None, если режим выключен.
 
-    Если prep_scan уже привёл картинку к 600 dpi, возвращаем 600.0: иначе движок
+    Если prep_scan уже привёл изображение к 600 dpi, возвращаем 600.0: иначе движок
     применит масштаб второй раз.
     """
     if not allow_fallback: return None
@@ -223,9 +223,9 @@ def check_scan(path, ruler_mm, skip_dpi=False, allow_dpi_fallback=None):
         if allow_dpi_fallback is None: allow_dpi_fallback = bool(load_settings().get('allow_dpi_fallback', True))
         if allow_dpi_fallback:
             msgs.append((YELLOW, 'Перекрестия не найдены: масштаб будет определён по DPI скана. '
-                                 'Проверьте размеры готового DXF и при необходимости уточните через «Калибр. X/Y».'))
+                                 'Проверьте размеры готового DXF и при необходимости уточните через «Калибровка X/Y».'))
         else:
-            msgs.append((RED, 'Не найдены два перекрестия для масштаба. Включите «Без крестов — масштаб по DPI» '
+            msgs.append((RED, 'Не найдены два перекрестия для масштаба. Включите «Без перекрестий — масштаб по DPI» '
                               'или отсканируйте лист с перекрестиями.'))
     elif not skip_dpi:
         d = float(np.hypot(*(np.asarray(pts[1]) - np.asarray(pts[0]))))
@@ -235,7 +235,7 @@ def check_scan(path, ruler_mm, skip_dpi=False, allow_dpi_fallback=None):
         if abs(near - dpi) / near > 0.06:
             msgs.append((YELLOW, 'Расстояние между перекрестиями по скану соответствует примерно %d dpi, а это необычное значение. '
                                  'Проверьте число в поле «Расстояние между перекрестиями»: если скан сделан на 600 dpi, '
-                                 'то по картинке там около %.0f мм. Неверное число даст неверные размеры всей детали.' % (dpi, dist600)))
+                                 'то по изображению там около %.0f мм. Неверное число даст неверные размеры всей детали.' % (dpi, dist600)))
         elif near < 500:
             msgs.append((YELLOW, 'По введённому расстоянию между перекрестиями выходит около %d dpi. Либо скан сделан с низким разрешением '
                                  '(нужно 600 dpi), либо в поле введено неверное число: при 600 dpi там около %.0f мм. '
@@ -244,7 +244,7 @@ def check_scan(path, ruler_mm, skip_dpi=False, allow_dpi_fallback=None):
 
 
 def _cross_dist(g, which):
-    """расстояние между перекрестиями в пикселях: which='top' (кресты в верхней полосе, как в шаблонах) или 'any' (где угодно), либо None"""
+    """расстояние между перекрестиями в пикселях: which='top' (перекрестия в верхней полосе, как в шаблонах) или 'any' (где угодно), либо None"""
     import numpy as np
     S = _engine()
     try:
@@ -321,7 +321,7 @@ def explain_error(text):
         return 'На диске не хватило места для результата.'
     if 'MemoryError' in t:
         return 'Не хватило памяти. Закройте лишние программы или сканируйте с разрешением 600 dpi, а не выше.'
-    return ('Не получилось обработать этот скан. Подробности сохранены в файле «имя_ошибка.txt» рядом с результатом: '
+    return ('Не удалось обработать этот скан. Подробности сохранены в файле «имя_ошибка.txt» рядом с результатом: '
             'пришлите его разработчику вместе со сканом.')
 
 
@@ -350,11 +350,11 @@ def traffic_light(info, mode_used, kind):
     if info.get('invalid_metrics') or info.get('missing_face_metrics'):
         return RED, 'Не удалось проверить отклонение контура от скана.', [
             'В отчёте нет корректных данных об отклонении контура: значения nan/inf или строки «deviation from scan line» отсутствуют. '
-            'Такой результат нельзя считать проверенным. Посмотрите картинку и при необходимости переделайте скан.']
+            'Такой результат нельзя считать проверенным. Проверьте изображение и при необходимости переделайте скан.']
     p95 = max([f['p95'] for f in info['faces']] or [0.0]); mx = max([f['mx'] for f in info['faces']] or [0.0])
     if p95 > 0.5 or mx > 2.5:
         level = YELLOW
-        det.append('Местами контур заметно отличается от линии на скане (до %.1f мм). Посмотрите картинку.' % mx)
+        det.append('Местами контур заметно отличается от линии на скане (до %.1f мм). Проверьте изображение.' % mx)
     if info['gaps'] > 0:
         level = YELLOW
         det.append('На линии есть длинные непрожжённые участки (%d шт.): контур там дорисован, проверьте.' % info['gaps'])
@@ -363,11 +363,11 @@ def traffic_light(info, mode_used, kind):
         if kind == 'grey':
             level = YELLOW
             det.append('Скан серый, и детали лежат без шаблона: тени могут сместить контур, особенно в узких пазах и у выступов. '
-                       'Проверьте картинку. Для надёжного результата сканируйте цветным на чёрной матовой бумаге при закрытой крышке.')
+                       'Проверьте изображение. Для надёжного результата сканируйте цветным на чёрной матовой бумаге при закрытой крышке.')
     head = 'Деталей: %d, отверстий: %d. Отклонение от скана: до %.2f мм (у 95%% точек).' % (info['contours'], info['holes'], p95)
     if info.get('dpi_fallback') and level != RED:
         level = YELLOW
-        det.append('Без эталонных крестов (по DPI): проверьте размеры и при необходимости уточните через «Калибр. X/Y».')
+        det.append('Без эталонных перекрестий (по DPI): проверьте размеры и при необходимости уточните через «Калибровка X/Y».')
     return level, head, det
 
 
@@ -386,7 +386,7 @@ def process_one(path, ruler_mm, outdir, mode='auto', name=None, scanner_sx=None,
                 fallback_dpi=None, allow_dpi_fallback=None, fallback_dpi_mode=None):
     """Обёртка: временная папка для исправленной копии скана всегда удаляется.
     scanner_sx/scanner_sy: поправки сканера; None -> берутся из настроек.
-    fallback_dpi: готовый DPI для режима «без крестов»; None -> вычислить из настроек."""
+    fallback_dpi: готовый DPI для режима «без перекрестий»; None -> вычислить из настроек."""
     tmpdir = tempfile.mkdtemp(prefix='s2d_prep_')
     try: return _process_one(path, ruler_mm, outdir, mode, name, tmpdir, scanner_sx, scanner_sy,
                              fallback_dpi, allow_dpi_fallback, fallback_dpi_mode)
@@ -470,11 +470,11 @@ def _process_one(path, ruler_mm, outdir, mode, name, tmpdir, scanner_sx=None, sc
         if res['s2d']:
             import scan2dxf_fix as FX
             nfl = len(FX.Fixer(dxf, res['s2d']).suspects())
-            if nfl: res['details'].append('Программа отметила мест, которые стоит проверить: %d. Откройте «Править контур…» и нажмите «Следующее сомнительное место».' % nfl)
+            if nfl: res['details'].append('Программа отметила участков для проверки: %d. Откройте «Редактор контура и масштаба…» и нажмите «Следующий участок».' % nfl)
     except Exception:
         pass
     if res['level'] == GREEN:
-        res['details'].append('Откройте картинку и убедитесь, что красная линия идёт по краю детали.')
+        res['details'].append('Откройте изображение и убедитесь, что красная линия идёт по краю детали.')
     return res
 
 
@@ -590,7 +590,7 @@ def run_gui(initial_files=(), start_mainloop=True):
     ttk.Button(fb, text='Папка…', command=pick_folder).pack(side='left', padx=4)
     ttk.Button(fb, text='Очистить', command=clear_files).pack(side='left')
 
-    card2 = ttk.LabelFrame(tab_work, text=' 2. Что на скане ', style='Card.TLabelframe'); card2.pack(fill='x', pady=(10, 0))
+    card2 = ttk.LabelFrame(tab_work, text=' 2. Режим распознавания ', style='Card.TLabelframe'); card2.pack(fill='x', pady=(10, 0))
     ttk.Combobox(card2, textvariable=mode_var, values=[label for _v, label in MODES],
                  state='readonly').pack(fill='x')
 
@@ -616,7 +616,7 @@ def run_gui(initial_files=(), start_mainloop=True):
     card_cal = ttk.LabelFrame(tab_settings, text=' Калибровка сканера (X/Y) ', style='Primary.TLabelframe'); card_cal.pack(fill='x')
     cal_lbl = ttk.Label(card_cal, textvariable=cal_var, wraplength=330); cal_lbl.pack(anchor='w')
     ttk.Label(card_cal, wraplength=330, foreground='#777', justify='left',
-              text='Сначала измерьте 1-ю деталь по X/Y, либо пропустите — тогда сработают кресты или DPI.').pack(anchor='w', pady=(2, 4))
+              text='Сначала измерьте 1-ю деталь по X/Y либо пропустите — тогда сработают перекрестия или DPI.').pack(anchor='w', pady=(2, 4))
     calb = ttk.Frame(card_cal); calb.pack(fill='x')
 
     def refresh_cal():
@@ -685,13 +685,13 @@ def run_gui(initial_files=(), start_mainloop=True):
 
     card_scale = ttk.LabelFrame(tab_settings, text=' Масштаб по умолчанию ', style='Card.TLabelframe'); card_scale.pack(fill='x', pady=(10, 0))
     scale_row = ttk.Frame(card_scale); scale_row.pack(fill='x')
-    ttk.Label(scale_row, text='Расстояние между крестами (мм):').pack(side='left')
+    ttk.Label(scale_row, text='Расстояние между перекрестиями (мм):').pack(side='left')
     ttk.Entry(scale_row, textvariable=ruler_var, width=8).pack(side='left', padx=(6, 0))
 
     dpi_fb_var = tk.BooleanVar(value=bool(st.get('allow_dpi_fallback', True)))
     dpi_mode_var = tk.StringVar(value=FALLBACK_DPI_LABELS.get(st.get('fallback_dpi_mode', 'auto'), 'Авто'))
     dpi_row = ttk.Frame(card_scale); dpi_row.pack(fill='x', pady=(4, 2))
-    ttk.Checkbutton(dpi_row, text='Если крестов нет — брать масштаб по DPI', variable=dpi_fb_var).pack(anchor='w')
+    ttk.Checkbutton(dpi_row, text='Без перекрестий — масштаб по DPI', variable=dpi_fb_var).pack(anchor='w')
     ttk.Combobox(dpi_row, textvariable=dpi_mode_var, values=('Авто', '600', '300', '1200'), width=6,
                  state='readonly').pack(anchor='w', pady=(2, 0))
 
@@ -718,10 +718,10 @@ def run_gui(initial_files=(), start_mainloop=True):
     ttk.Label(right, text='Результат', font=('', 11, 'bold')).pack(anchor='w')
     rl = tk.Listbox(right, height=3, activestyle='none', exportselection=False); rl.pack(fill='x', pady=(2, 6))
     info = tk.Text(right, height=5, wrap='word', state='disabled', relief='flat', background='#f4f4f4'); info.pack(fill='x')
-    pv = ttk.Label(right, text='Здесь будет картинка: красная линия на скане.', anchor='center')
+    pv = ttk.Label(right, text='Здесь будет изображение: красная линия на скане.', anchor='center')
     pv.pack(fill='both', expand=True, pady=(6, 6))
     rb = ttk.Frame(right); rb.pack(fill='x')
-    btn_fix = ttk.Button(rb, text='Править контур и масштаб…', style='Primary.TButton')
+    btn_fix = ttk.Button(rb, text='Редактор контура и масштаба…', style='Primary.TButton')
     btn_dxf = ttk.Button(rb, text='Открыть DXF'); btn_dir = ttk.Button(rb, text='Открыть папку')
     btn_fix.pack(side='left', padx=(0, 6))
     for b in (btn_dxf, btn_dir): b.pack(side='left', padx=(0, 6))
@@ -745,9 +745,9 @@ def run_gui(initial_files=(), start_mainloop=True):
                 if b64:
                     state['photo'] = tk.PhotoImage(data=b64); pv.configure(image=state['photo'], text='')
             except Exception:
-                pv.configure(image='', text='Не удалось показать картинку.')
+                pv.configure(image='', text='Не удалось показать изображение.')
         else:
-            pv.configure(image='', text='Картинки нет.')
+            pv.configure(image='', text='Изображение отсутствует.')
 
     rl.bind('<<ListboxSelect>>', show)
     btn_dxf.configure(command=lambda: current() and current()['dxf'] and open_path(current()['dxf']))
@@ -879,11 +879,11 @@ def open_editor(master, result, on_calibration_saved=None):
     ttk.Button(r2, text='Применить  (Enter)', command=lambda: apply_preview()).pack(side='left')
     ttk.Button(r2, text='Отмена  (Esc)', command=lambda: cancel()).pack(side='left', padx=4)
     ttk.Button(r2, text='Отменить правку  (Z)', command=lambda: do_undo()).pack(side='left', padx=(10, 0))
-    g2 = ttk.LabelFrame(bar, text=' Поиск ошибок ', padding=6); g2.pack(side='left', padx=(0, 8))
-    ttk.Button(g2, text='Следующее сомнительное место  (N)', command=lambda: next_flag()).pack(anchor='w')
+    g2 = ttk.LabelFrame(bar, text=' Участки для проверки ', padding=6); g2.pack(side='left', padx=(0, 8))
+    ttk.Button(g2, text='Следующий участок  (N)', command=lambda: next_flag()).pack(anchor='w')
     ttk.Label(g2, textvariable=flag_var, foreground='#555').pack(anchor='w', pady=(4, 0))
     g3 = ttk.LabelFrame(bar, text=' Файл и проверка ', padding=6); g3.pack(side='left')
-    ttk.Button(g3, text='Калибр. X/Y', command=lambda: start_calibration()).pack(anchor='w')
+    ttk.Button(g3, text='Калибровка X/Y', command=lambda: start_calibration()).pack(anchor='w')
     ttk.Button(g3, text='Сохранить  (Ctrl+S)', command=lambda: do_save()).pack(anchor='w', pady=(4, 0))
     ttk.Button(g3, text='Показать всё  (F)', command=lambda: fit_view()).pack(anchor='w', pady=(4, 0))
     hint = ttk.Label(win, textvariable=msg, padding=(10, 6), wraplength=980, font=('', 11)); hint.pack(fill='x')
@@ -894,7 +894,7 @@ def open_editor(master, result, on_calibration_saved=None):
     win.bind('<Configure>', fit_hint)
     cv = tk.Canvas(win, background='#ccc', highlightthickness=0); cv.pack(fill='both', expand=True)
     ttk.Label(win, padding=(8, 2), foreground='#666',
-              text='Колесо: масштаб.  Перетаскивание: сдвиг.  Красный контур: результат программы.  Зелёное: что получится после правки.  Жёлтые кольца: сомнительные места.').pack(fill='x')
+              text='Колесо: масштаб.  Перетаскивание: сдвиг.  Красный контур: результат программы.  Зелёное: что получится после правки.  Жёлтые кольца: участки для проверки.').pack(fill='x')
 
     def say(text, bad=False):
         msg.set(text); hint.configure(foreground='#b00020' if bad else '#1b5e20')
@@ -905,7 +905,7 @@ def open_editor(master, result, on_calibration_saved=None):
     def refresh_flags():
         try: st['flags'] = fx.suspects()
         except Exception: st['flags'] = []
-        st['cur'] = None; flag_var.set('Сомнительных мест: %d' % len(st['flags']) if st['flags'] else 'Сомнительных мест нет')
+        st['cur'] = None; flag_var.set('Участков для проверки: %d' % len(st['flags']) if st['flags'] else 'Участков для проверки нет')
 
     def reset_pending():
         st['pending'] = None; st['pv'] = None; st['await_face'] = None; redraw()
@@ -923,7 +923,7 @@ def open_editor(master, result, on_calibration_saved=None):
         so, sn = fx.diff_segments(old, new)
         st['pv'] = dict(p1=p1, p2=p2, kind=kind, segs=dict(old=so, new=sn), text=text)
         names = {'line': 'Прямая по краю', 'corner': 'Угол', 'arc': 'Дуга'}
-        say('%s: %s  Нравится? Enter: применить. Не то: Esc, или кликните в другое место. Если программа поняла неверно, выберите «Что исправлять» вручную.' % (names.get(kind, kind), text))
+        say('%s: %s  Enter — применить. Esc или клик в другое место — отменить. Если программа определила неверно, выберите «Что исправлять» вручную.' % (names.get(kind, kind), text))
         return True
 
     def recompute():
@@ -940,7 +940,7 @@ def open_editor(master, result, on_calibration_saved=None):
             kind, text = fx.fix_auto(pv['p1'], pv['p2'], mode_now())
         except FX.FixError as e:
             st['pv'] = None; say(str(e), True); redraw(); return
-        st['pv'] = None; st['dirty'] = True; refresh_flags(); say('Готово. %s Не понравилось: Z вернёт как было.' % text); redraw()
+        st['pv'] = None; st['dirty'] = True; refresh_flags(); say('Готово. %s Для отмены нажмите Z.' % text); redraw()
 
     def cancel():
         if st['measure']: st['measure'] = False; st['mm_marks'] = []
@@ -948,13 +948,13 @@ def open_editor(master, result, on_calibration_saved=None):
         st['pending'] = None; st['pv'] = None; st['await_face'] = None; say(HELLO); redraw()
 
     def next_flag():
-        if not st['flags']: say('Программа не нашла мест, где контур заметно расходится со сканом.'); return
+        if not st['flags']: say('Программа не нашла участков, где контур заметно расходится со сканом.'); return
         st['cur'] = 0 if st['cur'] is None else (st['cur'] + 1) % len(st['flags']); r = st['flags'][st['cur']]
         st['cx'], st['cy'] = r['pos']; st['z'] = max(st['z'], 22.0); st['pending'] = None; st['measure'] = False
         shown = show_preview(np.array(r['pos'], float))
-        head = 'Место %d из %d. %s ' % (st['cur'] + 1, len(st['flags']), r['text'])
+        head = 'Участок %d из %d. %s ' % (st['cur'] + 1, len(st['flags']), r['text'])
         if shown: say(head + 'Предлагаю исправление (зелёным). Enter: принять. N: пропустить и перейти к следующему.')
-        else: say(head + 'Если это правда ошибка, кликните рядом и посмотрите, что предложит программа.', False)
+        else: say(head + 'Если это действительно ошибка, кликните рядом и посмотрите, что предложит программа.', False)
         redraw()
 
     def canvas_size():
@@ -1098,7 +1098,7 @@ def open_editor(master, result, on_calibration_saved=None):
         except FX.FixError as e:
             st['pending'] = None; say(str(e), True)
         except Exception as e:
-            st['pending'] = None; say('Не получилось: %s' % e, True)
+            st['pending'] = None; say('Не удалось: %s' % e, True)
         redraw()
 
     def do_undo():
