@@ -93,6 +93,58 @@ def inside(pt, poly):
     return bool(np.count_nonzero(cond & (x < xi)) % 2)
 
 
+def _convex_hull(pts):
+    """Выпуклая оболочка (монотонная цепочка) на чистом Python: без cv2 и scipy."""
+    P = sorted(set((float(q[0]), float(q[1])) for q in np.asarray(pts, float)))
+    if len(P) < 3: return np.array(P, float)
+
+    def cross(o, a, b): return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lo, up = [], []
+    for q in P:
+        while len(lo) >= 2 and cross(lo[-2], lo[-1], q) <= 0: lo.pop()
+        lo.append(q)
+    for q in reversed(P):
+        while len(up) >= 2 and cross(up[-2], up[-1], q) <= 0: up.pop()
+        up.append(q)
+    return np.array(lo[:-1] + up[:-1], float)
+
+
+def min_area_dims(pts):
+    """Габариты по осям детали: минимальный по площади прямоугольник по рёбрам выпуклой оболочки.
+    -> (длинная сторона, короткая сторона, наклон к ближайшей оси в градусах 0..45)"""
+    P = np.asarray(pts, float)
+    if len(P) < 3:
+        return 0.0, 0.0, 0.0
+    H = _convex_hull(P)
+    if len(H) < 3:
+        lo, hi = P.min(0), P.max(0); return float(max(hi - lo)), float(min(hi - lo)), 0.0
+    best = None
+    for i in range(len(H)):
+        a, b = H[i], H[(i + 1) % len(H)]
+        th = math.atan2(b[1] - a[1], b[0] - a[0])
+        c, s = math.cos(th), math.sin(th)
+        Q = H @ np.array([[c, -s], [s, c]])          # поворот на -th
+        w = float(Q[:, 0].max() - Q[:, 0].min()); h = float(Q[:, 1].max() - Q[:, 1].min())
+        if best is None or w * h < best[0] - 1e-9: best = (w * h, w, h, th)
+    _, w, h, th = best
+    ang = math.degrees(th) % 90.0
+    tilt = ang if ang <= 45.0 else 90.0 - ang
+    return max(w, h), min(w, h), tilt
+
+
+def format_part_dims(info):
+    """Строка замера для строки состояния редактора (чистая функция, без tkinter)."""
+    if info is None: return 'Наведите на деталь для замера габаритов'
+    text = 'Деталь %d/%d: %.2f × %.2f мм' % (info['part_index'], info['part_count'], info['part_w'], info['part_h'])
+    if info.get('obb_w') is not None and info.get('tilt_deg', 0.0) > 3.0:
+        ref = sorted((info['part_w'], info['part_h'])); obb = sorted((info['obb_w'], info['obb_h']))
+        if max(abs(obb[0] - ref[0]), abs(obb[1] - ref[1])) > 0.5:
+            text += ' (по осям детали: %.2f × %.2f мм)' % (info['obb_w'], info['obb_h'])
+    if info.get('hole_w') is not None:
+        text += ' | Отверстие: %.2f × %.2f мм' % (info['hole_w'], info['hole_h'])
+    return text
+
+
 def intersect(p, d, q, e):
     """пересечение прямых p+t*d и q+s*e; None, если почти параллельны (угол < 15 градусов: пересечение неустойчиво)"""
     cr = d[0] * e[1] - d[1] * e[0]
@@ -608,6 +660,38 @@ class Fixer:
                 n1 = np.array([-u1[1], u1[0]]); return abs(float((b - a) @ n1)), a, b, 'расстояние между параллельными краями'
         return float(np.hypot(*(b - a))), a, b, 'расстояние между точками'
 
+    def inspect_at(self, pt_mm, tol_mm=3.0):
+        """Деталь под точкой: габариты по осям чертежа и по осям детали, отверстие рядом.
+        -> dict(part_index, part_count, part_w, part_h, obb_w, obb_h, tilt_deg, hole_w, hole_h) или None"""
+        p = np.asarray(pt_mm, float)
+        best = None
+        for i, k in enumerate(self.cut):
+            P = self.ents[k]['pts']
+            if inside(p, P):
+                area = abs(float(np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1]))) * 0.5
+                if best is None or area < best[0]: best = (area, i, k)
+        if best is None:
+            near = None
+            for i, k in enumerate(self.cut):
+                d = self._poly_dist(p, self.ents[k]['pts'])
+                if d <= tol_mm and (near is None or d < near[0]): near = (d, i, k)
+            if near is None: return None
+            best = near
+        _, i, k = best
+        P = self.ents[k]['pts']; lo, hi = P.min(0), P.max(0)
+        obb_w, obb_h, tilt = min_area_dims(P)
+        info = dict(part_index=i + 1, part_count=len(self.cut), part_w=float(hi[0] - lo[0]), part_h=float(hi[1] - lo[1]),
+                    obb_w=obb_w, obb_h=obb_h, tilt_deg=tilt, hole_w=None, hole_h=None)
+        hole = None
+        for e in self.ents:
+            if e['layer'] != 'HOLES' or len(e['pts']) < 3: continue
+            d = -1.0 if inside(p, e['pts']) else self._poly_dist(p, e['pts'])
+            if d <= tol_mm and (hole is None or d < hole[0]): hole = (d, e['pts'])
+        if hole is not None:
+            lo2, hi2 = hole[1].min(0), hole[1].max(0)
+            info['hole_w'] = float(hi2[0] - lo2[0]); info['hole_h'] = float(hi2[1] - lo2[1])
+        return info
+
     def scale(self, fx, fy=None):
         """умножить чертёж по осям на fx/fy (подгонка масштаба по контрольному размеру); данные скана подгоняются так, чтобы всё осталось на месте"""
         if fy is None: fy = fx
@@ -704,20 +788,24 @@ class Fixer:
         P = np.vstack([e['pts'] for k, e in enumerate(self.ents) if e['layer'] == 'CUT' and len(e['pts'])])
         return P.min(0), P.max(0)
 
-    def render(self, cx, cy, z, w, h, marks=(), flags=(), cur=None, preview=None):
-        """BGR-картинка w x h: скан + красный контур; (cx, cy) мм в центре, z пикселей на мм"""
+    def render(self, cx, cy, z, w, h, marks=(), flags=(), cur=None, preview=None, show_bg=True):
+        """BGR-картинка w x h: скан + красный контур; (cx, cy) мм в центре, z пикселей на мм.
+        show_bg=False рисует контуры на чистом светлом фоне без скана (та же геометрия и масштаб)."""
         import cv2
-        ppm = 0.5 * self.SC                    # пикселей фона на мм
-        j = 0
-        while z / ppm * (2 ** j) < 0.6 and j < 4: j += 1   # при сильном уменьшении берём уменьшенный фон
-        if self._pyr is None: self._pyr = [self.bg]
-        while len(self._pyr) <= j: self._pyr.append(cv2.resize(self._pyr[-1], None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
-        bg = self._pyr[j]; f = 2.0 ** j
-        A = 0.5 * self.SC * self.M @ np.diag([1.0 / self.SX, -1.0 / self.SY]) / f; t = 0.5 * self.X0 / f
-        Av = np.diag([z, -z]); tv = np.array([-cx * z + w / 2, cy * z + h / 2])
-        B = Av @ np.linalg.inv(A); mat = np.c_[B, tv - B @ t]
-        im = cv2.warpAffine(bg, mat, (w, h), flags=cv2.INTER_LINEAR, borderValue=200)
-        im = cv2.cvtColor(im, cv2.COLOR_GRAY2BGR)
+        if show_bg:
+            ppm = 0.5 * self.SC                    # пикселей фона на мм
+            j = 0
+            while z / ppm * (2 ** j) < 0.6 and j < 4: j += 1   # при сильном уменьшении берём уменьшенный фон
+            if self._pyr is None: self._pyr = [self.bg]
+            while len(self._pyr) <= j: self._pyr.append(cv2.resize(self._pyr[-1], None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
+            bg = self._pyr[j]; f = 2.0 ** j
+            A = 0.5 * self.SC * self.M @ np.diag([1.0 / self.SX, -1.0 / self.SY]) / f; t = 0.5 * self.X0 / f
+            Av = np.diag([z, -z]); tv = np.array([-cx * z + w / 2, cy * z + h / 2])
+            B = Av @ np.linalg.inv(A); mat = np.c_[B, tv - B @ t]
+            im = cv2.warpAffine(bg, mat, (w, h), flags=cv2.INTER_LINEAR, borderValue=200)
+            im = cv2.cvtColor(im, cv2.COLOR_GRAY2BGR)
+        else:
+            im = np.full((h, w, 3), 252, np.uint8)
         def tov(P): P = np.atleast_2d(P); return np.c_[(P[:, 0] - cx) * z + w / 2, (cy - P[:, 1]) * z + h / 2]
         for e in self.ents:
             if e['layer'] not in ('CUT', 'HOLES') or len(e['pts']) < 2: continue

@@ -137,6 +137,87 @@ def test_run_gui_builds_two_tabs_live(tmp_path, monkeypatch):
         root.destroy()
 
 
+def test_editor_has_background_toggle_and_ruler_mode_in_source():
+    source = inspect.getsource(scan2dxf_app.open_editor)
+
+    assert 'Подложка  (B)' in source
+    assert 'Линейка (замер)' in source
+    assert 'show_bg=show_bg.get()' in source
+    assert 'format_part_dims' in source
+    assert 'inspect_at' in source
+
+
+@live_tk
+def test_open_editor_background_toggle_and_ruler_mode_live(tmp_path):
+    import types
+
+    import numpy as np
+    import tkinter as tk
+    from tkinter import ttk
+
+    import scan2dxf_fix
+
+    square = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]])
+    dxf = tmp_path / 'part.dxf'
+    s2d = tmp_path / 'part.s2d'
+    scan2dxf_fix.write_dxf(str(dxf), ['0', 'SECTION', '2', 'ENTITIES'],
+                           [dict(layer='CUT', pts=square.copy(), closed=True)])
+    with open(s2d, 'wb') as fh:
+        np.savez_compressed(fh, SC=10.0, M=np.eye(2), X0=np.zeros(2), OFF=0.3, SX=1.0, SY=1.0,
+                            bg=np.zeros((4, 4), np.uint8), ids=np.array([0]), c0=square.copy())
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip('Tk unavailable: %s' % exc)
+    win = None
+    try:
+        editor = scan2dxf_app.open_editor(root, dict(name='part', dxf=str(dxf), s2d=str(s2d), rot_deg=0))
+        win = editor['win']
+        win.update_idletasks()
+        win.update()
+
+        checks = [w for w in _walk(win) if isinstance(w, ttk.Checkbutton) and 'Подложка' in str(w.cget('text'))]
+        assert checks, 'no background toggle'
+        assert editor['show_bg'].get() is True
+        checks[0].invoke()
+        win.update()
+        assert editor['show_bg'].get() is False
+        editor['handlers']['toggle_bg']()
+        win.update()
+        assert editor['show_bg'].get() is True
+
+        editor['handlers']['key'](types.SimpleNamespace(char='b', keysym='b', keycode=66, widget=win))
+        assert editor['show_bg'].get() is False
+        entry = tk.Entry(win)
+        editor['handlers']['key'](types.SimpleNamespace(char='b', keysym='b', keycode=66, widget=entry))
+        assert editor['show_bg'].get() is False
+        entry.destroy()
+        editor['handlers']['key'](types.SimpleNamespace(char='b', keysym='b', keycode=66, widget=win))
+        assert editor['show_bg'].get() is True
+
+        combos = [w for w in _walk(win) if isinstance(w, ttk.Combobox)]
+        ruler = [w for w in combos if 'Линейка (замер)' in tuple(w.cget('values'))]
+        assert ruler, 'ruler mode missing from the mode selector'
+        editor['mode_var'].set('Линейка (замер)')
+        ruler[0].event_generate('<<ComboboxSelected>>')
+        win.update()
+
+        editor['handlers']['fit']()
+        win.update()
+        editor['handlers']['ruler_click'](np.array([0.0, 0.0]))
+        editor['handlers']['ruler_click'](np.array([3.0, 4.0]))
+        win.update()
+        assert editor['st']['ruler_line'] is not None
+
+        editor['handlers']['update_dims'](types.SimpleNamespace(x=editor['st']['w'] // 2, y=editor['st']['h'] // 2))
+        assert editor['dims_var'].get().startswith('Деталь 1/1')
+        assert editor['dims_label'].winfo_width() >= 0
+    finally:
+        if win is not None:
+            win.destroy()
+        root.destroy()
+
+
 @live_tk
 def test_open_editor_hint_fits_window_live(tmp_path):
     import numpy as np

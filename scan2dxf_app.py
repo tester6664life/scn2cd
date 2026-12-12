@@ -862,10 +862,12 @@ def open_editor(master, result, on_calibration_saved=None):
 
     win = tk.Toplevel(master); win.title('Правка контура: ' + result['name']); win.geometry('1120x800')
     st = dict(flags=[], cur=None, cx=0.0, cy=0.0, z=2.0, w=900, h=640, pending=None, photo=None, moved=False, press=None, drag=None,
-              dirty=bool(saved_ops and fx.ops), job=None, pv=None, await_face=None, measure=False, mm_marks=[], calib=None)
-    MODES = {'Автоматически': 'auto', 'Прямая': 'line', 'Угол': 'corner', 'Дуга или кривая': 'arc'}
+              dirty=bool(saved_ops and fx.ops), job=None, pv=None, await_face=None, measure=False, mm_marks=[], calib=None,
+              ruler=None, ruler_line=None, hover=None)
+    MODES = {'Автоматически': 'auto', 'Прямая': 'line', 'Угол': 'corner', 'Дуга или кривая': 'arc', 'Линейка (замер)': 'ruler'}
     mode_var = tk.StringVar(value='Автоматически'); two_var = tk.BooleanVar(value=False); now_var = tk.BooleanVar(value=False)
-    msg = tk.StringVar(value=''); flag_var = tk.StringVar(value='')
+    show_bg = tk.BooleanVar(value=True)
+    msg = tk.StringVar(value=''); flag_var = tk.StringVar(value=''); dims_var = tk.StringVar(value=FX.format_part_dims(None))
 
     bar = ttk.Frame(win, padding=(6, 6, 6, 2)); bar.pack(fill='x')
     g1 = ttk.LabelFrame(bar, text=' Исправить: кликните по месту на контуре ', padding=6); g1.pack(side='left', padx=(0, 8))
@@ -883,9 +885,11 @@ def open_editor(master, result, on_calibration_saved=None):
     ttk.Button(g2, text='Следующий участок  (N)', command=lambda: next_flag()).pack(anchor='w')
     ttk.Label(g2, textvariable=flag_var, foreground='#555').pack(anchor='w', pady=(4, 0))
     g3 = ttk.LabelFrame(bar, text=' Файл и проверка ', padding=6); g3.pack(side='left')
-    ttk.Button(g3, text='Калибровка X/Y', command=lambda: start_calibration()).pack(anchor='w')
-    ttk.Button(g3, text='Сохранить  (Ctrl+S)', command=lambda: do_save()).pack(anchor='w', pady=(4, 0))
-    ttk.Button(g3, text='Показать всё  (F)', command=lambda: fit_view()).pack(anchor='w', pady=(4, 0))
+    g3.columnconfigure(0, weight=1); g3.columnconfigure(1, weight=1)
+    ttk.Button(g3, text='Калибровка X/Y', command=lambda: start_calibration()).grid(row=0, column=0, sticky='ew', padx=(0, 4), pady=(0, 4))
+    ttk.Button(g3, text='Сохранить  (Ctrl+S)', command=lambda: do_save()).grid(row=0, column=1, sticky='ew', pady=(0, 4))
+    ttk.Button(g3, text='Показать всё  (F)', command=lambda: fit_view()).grid(row=1, column=0, sticky='ew', padx=(0, 4))
+    ttk.Checkbutton(g3, text='Подложка  (B)', variable=show_bg, command=lambda: redraw()).grid(row=1, column=1, sticky='w')
     hint = ttk.Label(win, textvariable=msg, padding=(10, 6), wraplength=980, font=('', 11)); hint.pack(fill='x')
 
     def fit_hint(ev):
@@ -893,8 +897,10 @@ def open_editor(master, result, on_calibration_saved=None):
 
     win.bind('<Configure>', fit_hint)
     cv = tk.Canvas(win, background='#ccc', highlightthickness=0); cv.pack(fill='both', expand=True)
-    ttk.Label(win, padding=(8, 2), foreground='#666',
-              text='Колесо: масштаб.  Перетаскивание: сдвиг.  Красный контур: результат программы.  Зелёное: что получится после правки.  Жёлтые кольца: участки для проверки.').pack(fill='x')
+    status = ttk.Frame(win, padding=(8, 2)); status.pack(fill='x')
+    ttk.Label(status, foreground='#666', text='Колесо: масштаб.  Перетаскивание: сдвиг.  Красный контур: результат программы.  Зелёное: что получится после правки.  Жёлтые кольца: участки для проверки.').pack(side='left', fill='x', expand=True)
+    dims_label = ttk.Label(status, textvariable=dims_var, foreground='#0d47a1', font=('', 10, 'bold'), anchor='e', justify='right')
+    dims_label.pack(side='right', padx=(8, 0))
 
     def say(text, bad=False):
         msg.set(text); hint.configure(foreground='#b00020' if bad else '#1b5e20')
@@ -928,8 +934,14 @@ def open_editor(master, result, on_calibration_saved=None):
 
     def recompute():
         """после смены «Что исправлять» пересчитать предпросмотр для того же места"""
-        pv = st['pv']
-        if pv is not None: show_preview(pv['p1'], pv['p2']); redraw()
+        if mode_now() == 'ruler':
+            st['pending'] = None; st['pv'] = None; st['ruler'] = None; st['ruler_line'] = None
+            say('Линейка: кликните две точки на чертеже, чтобы измерить расстояние. Чертёж не меняется.')
+            redraw()
+        else:
+            st['ruler'] = None; st['ruler_line'] = None
+            pv = st['pv']
+            if pv is not None: show_preview(pv['p1'], pv['p2']); redraw()
         try: win.focus_set()
         except Exception: pass
 
@@ -940,11 +952,11 @@ def open_editor(master, result, on_calibration_saved=None):
             kind, text = fx.fix_auto(pv['p1'], pv['p2'], mode_now())
         except FX.FixError as e:
             st['pv'] = None; say(str(e), True); redraw(); return
-        st['pv'] = None; st['dirty'] = True; refresh_flags(); say('Готово. %s Для отмены нажмите Z.' % text); redraw()
+        st['pv'] = None; st['dirty'] = True; refresh_flags(); say('Готово. %s Для отмены нажмите Z.' % text); redraw(); refresh_dims()
 
     def cancel():
         if st['measure']: st['measure'] = False; st['mm_marks'] = []
-        st['calib'] = None
+        st['calib'] = None; st['ruler'] = None; st['ruler_line'] = None
         st['pending'] = None; st['pv'] = None; st['await_face'] = None; say(HELLO); redraw()
 
     def next_flag():
@@ -968,12 +980,27 @@ def open_editor(master, result, on_calibration_saved=None):
     def redraw(_=None):
         st['job'] = None; canvas_size()
         marks = ([st['pending']] if st['pending'] is not None else []) + list(st.get('mm_marks', []))
-        pv = st['pv']['segs'] if st['pv'] else None
-        im = fx.render(st['cx'], st['cy'], st['z'], st['w'], st['h'], marks, st['flags'], st['cur'], pv)
+        if st['pv']: pv = st['pv']['segs']
+        elif st.get('ruler_line'): pv = dict(old=[], new=[st['ruler_line']])
+        else: pv = None
+        im = fx.render(st['cx'], st['cy'], st['z'], st['w'], st['h'], marks, st['flags'], st['cur'], pv, show_bg=show_bg.get())
         ok, enc = cv2.imencode('.png', im)
         if not ok: return
         st['photo'] = tk.PhotoImage(data=base64.b64encode(enc.tobytes()).decode('ascii'))
         cv.delete('all'); cv.create_image(0, 0, anchor='nw', image=st['photo'])
+
+    def toggle_bg():
+        show_bg.set(not show_bg.get()); redraw()
+
+    def refresh_dims():
+        p = st.get('hover')
+        try: info = fx.inspect_at(p) if p is not None else None
+        except Exception: info = None
+        dims_var.set(FX.format_part_dims(info))
+
+    def update_dims(ev):
+        st['hover'] = to_mm(ev)
+        refresh_dims()
 
     def later():
         if st['job'] is None: st['job'] = win.after(30, redraw)
@@ -986,6 +1013,18 @@ def open_editor(master, result, on_calibration_saved=None):
     def start_measure():
         st['measure'] = True; st['calib'] = None; st['pending'] = None; st['pv'] = None; st['mm_marks'] = []
         say('Проверка размера: кликните на двух краях, между которыми вы мерили штангенциркулем (например, на противоположных сторонах детали). Esc: выйти.'); redraw()
+
+    def ruler_click(p):
+        """Линейка: две точки, расстояние и разность по осям. Чертеж не меняется."""
+        if st['ruler'] is None:
+            st['ruler'] = p; st['mm_marks'] = [p]; st['ruler_line'] = None
+            say('Линейка: кликните вторую точку для замера. Чертёж не меняется.')
+        else:
+            a, st['ruler'] = st['ruler'], None
+            dx, dy = p[0] - a[0], p[1] - a[1]
+            st['ruler_line'] = (a, p); st['mm_marks'] = [a, p]
+            say('Замер: %.2f мм (ΔX=%.2f, ΔY=%.2f)' % (math.hypot(dx, dy), abs(dx), abs(dy)))
+        redraw()
 
     def do_measure(a, b):
         st['measure'] = False
@@ -1002,7 +1041,7 @@ def open_editor(master, result, on_calibration_saved=None):
         if r0: note += 'Если у других деталей такое же расхождение, то расстояние между перекрестиями на самом деле около %.2f мм, а не %.2f: впишите его в основном окне и преобразуйте скан заново. ' % (r0 * f, r0)
         if abs(f - 1) > 0.1: say(note + 'Это слишком много: проверьте, что вы измеряли тот же размер.', True); return
         if messagebox.askyesno('Проверка размера', note + '\n\nПодогнать масштаб всего чертежа на %+.2f%%?' % ((f - 1) * 100)):
-            fx.scale(f); st['dirty'] = True; refresh_flags(); st['mm_marks'] = []; say('Масштаб подогнан: теперь этот размер %.2f мм (с точностью шага сетки 0.05 мм).' % val)
+            fx.scale(f); st['dirty'] = True; refresh_flags(); st['mm_marks'] = []; say('Масштаб подогнан: теперь этот размер %.2f мм (с точностью шага сетки 0.05 мм).' % val); refresh_dims()
         else:
             say(note)
 
@@ -1016,7 +1055,7 @@ def open_editor(master, result, on_calibration_saved=None):
 
     def start_calibration():
         st['measure'] = False; st['mm_marks'] = []
-        st['pending'] = None; st['pv'] = None; st['await_face'] = None
+        st['pending'] = None; st['pv'] = None; st['await_face'] = None; st['ruler'] = None; st['ruler_line'] = None
         st['calib'] = dict(step='x', p1=None, seg_x=None)
         say('Калибровка X/Y (1/2): кликните 2 точки ширины (по X)'); redraw()
 
@@ -1046,7 +1085,7 @@ def open_editor(master, result, on_calibration_saved=None):
         except FX.FixError as e:
             messagebox.showerror('Калибровка X/Y', str(e), parent=win); say(str(e), True); redraw(); return
         st['dirty'] = True; st['pv'] = None; refresh_flags()
-        say('Калибровка применена: X×%.4f, Y×%.4f. Сохраните чертёж (Ctrl+S).' % (fxv, fyv)); redraw()
+        say('Калибровка применена: X×%.4f, Y×%.4f. Сохраните чертёж (Ctrl+S).' % (fxv, fyv)); redraw(); refresh_dims()
         if messagebox.askyesno('Калибровка X/Y', 'Применить X=%.4f  Y=%.4f ко всем следующим сканам?' % (nsx, nsy), parent=win):
             prof['scanner_sx'] = nsx; prof['scanner_sy'] = nsy
             save_settings(prof)
@@ -1067,7 +1106,8 @@ def open_editor(master, result, on_calibration_saved=None):
         except Exception: pass
 
     def on_motion(ev):
-        if st['drag'] is None: return
+        if st['drag'] is None:
+            update_dims(ev); return
         x0, y0, cx0, cy0 = st['drag']
         if abs(ev.x - x0) + abs(ev.y - y0) > 5: st['moved'] = True
         if st['moved']:
@@ -1082,6 +1122,7 @@ def open_editor(master, result, on_calibration_saved=None):
             elif st['measure']:
                 if st['pending'] is None: st['pending'] = p; st['mm_marks'] = []; say('Теперь кликните на втором крае.')
                 else: a, st['pending'] = st['pending'], None; do_measure(a, p)
+            elif mode_now() == 'ruler': ruler_click(p)
             elif st['await_face'] is not None:
                 p1, p2 = st['await_face']; k = fx.select_face_at(p)
                 if k is None: say('Кликните внутри контура нужной детали.', True)
@@ -1102,7 +1143,7 @@ def open_editor(master, result, on_calibration_saved=None):
         redraw()
 
     def do_undo():
-        say('Правка отменена.' if fx.undo() else 'Отменять нечего.', False); st['pending'] = None; st['pv'] = None; st['dirty'] = True; refresh_flags(); redraw()
+        say('Правка отменена.' if fx.undo() else 'Отменять нечего.', False); st['pending'] = None; st['pv'] = None; st['dirty'] = True; refresh_flags(); redraw(); refresh_dims()
 
     def do_save():
         try:
@@ -1113,10 +1154,13 @@ def open_editor(master, result, on_calibration_saved=None):
             say('Не удалось сохранить: %s' % e, True)
 
     def on_key(ev):
+        w = getattr(ev, 'widget', None)
+        if w is not None and hasattr(w, 'winfo_class') and w.winfo_class() in ('Entry', 'TEntry', 'Text', 'TCombobox'): return
         ch = (getattr(ev, 'char', '') or '').lower(); ks = getattr(ev, 'keysym', '') or ''
         if ch in ('z', 'я') or ks in ('z', 'Z', 'Cyrillic_ya', 'Cyrillic_YA'): do_undo()
         elif ch in ('n', 'т') or ks in ('n', 'N', 'Cyrillic_te', 'Cyrillic_TE'): next_flag()
         elif ch in ('f', 'а') or ks in ('f', 'F', 'Cyrillic_a', 'Cyrillic_A'): fit_view()
+        elif ch in ('b', 'и') or ks in ('b', 'B', 'Cyrillic_i', 'Cyrillic_I') or getattr(ev, 'keycode', None) == 66: toggle_bg()
 
     def on_close():
         if st['dirty'] and messagebox.askyesnocancel('Правка контура', 'Сохранить исправленный чертёж?') is True: do_save()
@@ -1132,9 +1176,10 @@ def open_editor(master, result, on_calibration_saved=None):
     refresh_flags(); say(HELLO); win.after(100, fit_view)
     try: win.focus_set()
     except Exception: pass
-    return dict(fx=fx, st=st, win=win, hint=hint,
+    return dict(fx=fx, st=st, win=win, hint=hint, show_bg=show_bg, dims_var=dims_var, dims_label=dims_label, mode_var=mode_var,
                 handlers=dict(next_flag=next_flag, press=on_press, release=on_release, motion=on_motion, wheel=on_wheel, save=do_save, undo=do_undo, fit=fit_view,
-                                            apply=apply_preview, cancel=cancel, measure=start_measure, calibration=start_calibration, mode_var=mode_var, two_var=two_var, now_var=now_var, key=on_key))
+                                            apply=apply_preview, cancel=cancel, measure=start_measure, calibration=start_calibration, mode_var=mode_var, two_var=two_var, now_var=now_var, key=on_key,
+                                            toggle_bg=toggle_bg, update_dims=update_dims, ruler_click=ruler_click))
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
