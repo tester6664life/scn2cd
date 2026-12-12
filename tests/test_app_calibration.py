@@ -136,3 +136,29 @@ def test_app_imports_without_tkinter_display():
 
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == 'False'
+
+
+def test_format_calibration_result_settings_small_shift():
+    text = scan2dxf_app.format_calibration_result(1.01, 0.99, 1.01, 0.99)
+
+    assert text.startswith('Профиль сканера сохранён: X=1.0100  Y=0.9900.')
+    assert 'Преобразуйте нужные сканы заново' in text
+    assert 'Ctrl+S' not in text
+    assert 'Изменение масштаба заметное' not in text
+
+
+def test_format_calibration_result_settings_large_shift_recommends_reconvert():
+    text = scan2dxf_app.format_calibration_result(1.08, 1.0, 1.08, 1.0)
+
+    assert 'Изменение масштаба заметное (>5%)' in text
+    assert '«Преобразовать в DXF»' in text
+    assert 'Ctrl+S' not in text
+
+
+def test_format_calibration_result_editor_mentions_save_and_large_shift():
+    text = scan2dxf_app.format_calibration_result(1.10, 1.0, 1.10, 1.0, in_editor=True)
+
+    assert 'Ctrl+S' in text
+    assert 'Новые сканы будут учитывать профиль автоматически' in text
+    assert 'Изменение масштаба заметное (>5%)' in text
+    assert 'Преобразуйте нужные сканы заново' not in text

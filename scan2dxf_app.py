@@ -109,6 +109,23 @@ def format_calibration_status(sx, sy):
     return 'Не откалиброван (X=1.0000  Y=1.0000) — можно пропустить', False
 
 
+def format_calibration_result(sx, sy, fx=1.0, fy=1.0, in_editor=False):
+    """Текст подтверждения после калибровки X/Y: что сохранено и что делать дальше.
+
+    fx/fy — насколько изменился масштаб открытого чертежа или профиля (1.0 = без изменений).
+    """
+    text = 'Профиль сканера сохранён: X=%.4f  Y=%.4f.' % (sx, sy)
+    if in_editor:
+        text += (' Открытый чертёж отмасштабирован — не забудьте Сохранить (Ctrl+S).'
+                 ' Новые сканы будут учитывать профиль автоматически.')
+    else:
+        text += ' Преобразуйте нужные сканы заново, чтобы применить новый масштаб.'
+    if max(abs(float(fx) - 1.0), abs(float(fy) - 1.0)) > 0.05:
+        text += (' Изменение масштаба заметное (>5%): рекомендуем заново нажать «Преобразовать в DXF»,'
+                 ' чтобы пазы и фильтры деталей пересчитались в правильном масштабе.')
+    return text
+
+
 def resolve_scan_axes(scanner_sx, scanner_sy, rot_deg=0):
     """Поправки сканера по осям с учётом поворота листа. -> (sx, sy).
 
@@ -354,7 +371,7 @@ def traffic_light(info, mode_used, kind):
     p95 = max([f['p95'] for f in info['faces']] or [0.0]); mx = max([f['mx'] for f in info['faces']] or [0.0])
     if p95 > 0.5 or mx > 2.5:
         level = YELLOW
-        det.append('Местами контур заметно отличается от линии на скане (до %.1f мм). Проверьте изображение.' % mx)
+        det.append('Местами контур заметно смещён от оси линии на скане (до %.1f мм). Проверьте изображение и при необходимости поправьте в редакторе.' % mx)
     if info['gaps'] > 0:
         level = YELLOW
         det.append('На линии есть длинные непрожжённые участки (%d шт.): контур там дорисован, проверьте.' % info['gaps'])
@@ -364,7 +381,7 @@ def traffic_light(info, mode_used, kind):
             level = YELLOW
             det.append('Скан серый, и детали лежат без шаблона: тени могут сместить контур, особенно в узких пазах и у выступов. '
                        'Проверьте изображение. Для надёжного результата сканируйте цветным на чёрной матовой бумаге при закрытой крышке.')
-    head = 'Деталей: %d, отверстий: %d. Отклонение от скана: до %.2f мм (у 95%% точек).' % (info['contours'], info['holes'], p95)
+    head = 'Деталей: %d, отверстий: %d. Расхождение с осью выжженной линии: до %.2f мм (95%% точек; учитывает ширину прожога).' % (info['contours'], info['holes'], p95)
     if info.get('dpi_fallback') and level != RED:
         level = YELLOW
         det.append('Без эталонных перекрестий (по DPI): проверьте размеры и при необходимости уточните через «Калибровка X/Y».')
@@ -666,14 +683,17 @@ def run_gui(initial_files=(), start_mainloop=True):
             if any(v is None for v in vals.values()):
                 messagebox.showerror('Калибровка сканера', 'Введите все четыре размера числами в миллиметрах, например 100 или 99,5.', parent=win); return
             try:
+                old_sx, old_sy = st.get('scanner_sx', 1.0), st.get('scanner_sy', 1.0)
                 sx, sy = FX.compute_scanner_scales(vals['dxf_x'], vals['real_x'], vals['dxf_y'], vals['real_y'],
-                                                   cur_sx=st.get('scanner_sx', 1.0), cur_sy=st.get('scanner_sy', 1.0),
+                                                   cur_sx=old_sx, cur_sy=old_sy,
                                                    rot_deg=state.get('last_rot_deg', 0))
             except FX.FixError as e:
                 messagebox.showerror('Калибровка сканера', str(e), parent=win); return
             st['scanner_sx'] = sx; st['scanner_sy'] = sy
             save_settings(st); refresh_cal()
-            messagebox.showinfo('Калибровка сканера', 'Сохранено: X=%.4f  Y=%.4f. Преобразуйте сканы заново.' % (sx, sy), parent=win)
+            fx = sx / old_sx if old_sx else 1.0
+            fy = sy / old_sy if old_sy else 1.0
+            messagebox.showinfo('Калибровка сканера', format_calibration_result(sx, sy, fx, fy), parent=win)
             win.destroy()
 
         cb = ttk.Frame(frm); cb.pack(fill='x', pady=(10, 0))
@@ -1088,7 +1108,7 @@ def open_editor(master, result, on_calibration_saved=None):
             prof['scanner_sx'] = nsx; prof['scanner_sy'] = nsy
             save_settings(prof)
             if on_calibration_saved: on_calibration_saved(nsx, nsy)
-            say('Калибровка сканера сохранена: X=%.4f  Y=%.4f.' % (nsx, nsy))
+            say(format_calibration_result(nsx, nsy, fxv, fyv, in_editor=True))
 
     def to_mm(ev): return fx.view_to_mm(ev.x, ev.y, st['cx'], st['cy'], st['z'], st['w'], st['h'])
 

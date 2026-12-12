@@ -24,6 +24,7 @@ PUBLIC_SIGNATURES = {
                      'fallback_dpi', 'allow_dpi_fallback', 'fallback_dpi_mode'],
     'analyse_report': ['report'],
     'traffic_light': ['info', 'mode_used', 'kind'],
+    'format_calibration_result': ['sx', 'sy', 'fx', 'fy', 'in_editor'],
     'open_editor': ['master', 'result', 'on_calibration_saved'],
     'run_gui': ['initial_files', 'start_mainloop'],
 }
@@ -67,6 +68,25 @@ def test_calibration_status_ignores_tiny_deviations(sx, sy):
     _text, calibrated = scan2dxf_app.format_calibration_status(sx, sy)
 
     assert calibrated is False
+
+
+def _info(p95, mx, **extra):
+    return dict(faces=[dict(p95=p95, mx=mx)], contours=1, holes=0, gaps=0, **extra)
+
+
+def test_traffic_light_wording_distinguishes_all_levels():
+    green, green_head, _ = scan2dxf_app.traffic_light(_info(0.1, 0.2), 'lines', 'grey')
+    assert green == scan2dxf_app.GREEN
+    assert 'осью выжженной линии' in green_head
+    assert 'ширину прожога' in green_head
+
+    yellow, _, yellow_details = scan2dxf_app.traffic_light(_info(0.8, 3.0), 'lines', 'grey')
+    assert yellow == scan2dxf_app.YELLOW
+    assert any('смещён от оси линии' in d for d in yellow_details)
+
+    red, red_head, red_details = scan2dxf_app.traffic_light(_info(0.1, 0.2, invalid_metrics=True), 'lines', 'grey')
+    assert red == scan2dxf_app.RED
+    assert 'отклонен' in (red_head + ' ' + ' '.join(red_details)).lower()
 
 
 def test_public_functions_keep_their_signatures():
