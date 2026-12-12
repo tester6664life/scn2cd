@@ -250,3 +250,64 @@ def test_open_editor_hint_fits_window_live(tmp_path):
         if win is not None:
             win.destroy()
         root.destroy()
+
+
+@live_tk
+def test_open_editor_hover_updates_dims_at_real_canvas_coordinates(tmp_path):
+    import tkinter as tk
+
+    import numpy as np
+
+    import scan2dxf_fix
+
+    rect = np.array([[0.0, 0.0], [40.0, 0.0], [40.0, 30.0], [0.0, 30.0]])
+    dxf = tmp_path / 'part.dxf'
+    s2d = tmp_path / 'part.s2d'
+    scan2dxf_fix.write_dxf(str(dxf), ['0', 'SECTION', '2', 'ENTITIES'],
+                           [dict(layer='CUT', pts=rect.copy(), closed=True)])
+    with open(s2d, 'wb') as fh:
+        np.savez_compressed(fh, SC=10.0, M=np.eye(2), X0=np.zeros(2), OFF=0.3, SX=1.0, SY=1.0,
+                            bg=np.zeros((4, 4), np.uint8), ids=np.array([0]), c0=rect.copy())
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip('Tk unavailable: %s' % exc)
+    win = None
+    try:
+        editor = scan2dxf_app.open_editor(root, dict(name='part', dxf=str(dxf), s2d=str(s2d), rot_deg=0))
+        win = editor['win']
+        win.update_idletasks()
+        win.update()
+        editor['handlers']['fit']()
+        win.update()
+
+        canvas = [w for w in _walk(win) if isinstance(w, tk.Canvas)][0]
+        st = editor['st']
+        assert (st['w'], st['h']) == (canvas.winfo_width(), canvas.winfo_height())
+        assert editor['dims_var'].get() == 'Наведите на деталь для замера габаритов'
+
+        def pixel(x_mm, y_mm):
+            """пиксель холста, в который render() рисует точку (x_mm, y_mm)"""
+            return (int(round((x_mm - st['cx']) * st['z'] + st['w'] / 2)),
+                    int(round((st['cy'] - y_mm) * st['z'] + st['h'] / 2)))
+
+        centre = pixel(20.0, 15.0)
+        assert 0 < centre[0] < st['w'] and 0 < centre[1] < st['h']
+        canvas.event_generate('<Motion>', x=centre[0], y=centre[1])
+        win.update()
+        assert editor['dims_var'].get() == 'Деталь 1/1: 40.00 × 30.00 мм'
+
+        margin = pixel(20.0 - (st['w'] / 2 - 2) / st['z'], 15.0 + (st['h'] / 2 - 2) / st['z'])
+        assert (margin[0], margin[1]) == (2, 2)
+        canvas.event_generate('<Motion>', x=margin[0], y=margin[1])
+        win.update()
+        assert editor['dims_var'].get() == 'Наведите на деталь для замера габаритов'
+
+        canvas.event_generate('<ButtonPress-1>', x=centre[0], y=centre[1])
+        canvas.event_generate('<ButtonRelease-1>', x=centre[0], y=centre[1])
+        win.update()
+        assert editor['dims_var'].get() == 'Деталь 1/1: 40.00 × 30.00 мм'
+    finally:
+        if win is not None:
+            win.destroy()
+        root.destroy()
