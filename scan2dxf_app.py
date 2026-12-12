@@ -885,7 +885,7 @@ def open_editor(master, result, on_calibration_saved=None):
               dirty=bool(saved_ops and fx.ops), job=None, pv=None, await_face=None, measure=False, mm_marks=[], calib=None,
               ruler=None, ruler_line=None, hover=None, sym_axis=None)
     MODES = {'Автоматически': 'auto', 'Прямая': 'line', 'Угол': 'corner', 'Дуга или кривая': 'arc',
-             'Симметрия (половина)': 'symmetry', 'Линейка (замер)': 'ruler'}
+             'Симметрия (половина)': 'symmetry', 'Окно / паз (размер)': 'hole', 'Линейка (замер)': 'ruler'}
     mode_var = tk.StringVar(value='Автоматически'); two_var = tk.BooleanVar(value=False); now_var = tk.BooleanVar(value=False)
     show_bg = tk.BooleanVar(value=True)
     msg = tk.StringVar(value=''); flag_var = tk.StringVar(value=''); dims_var = tk.StringVar(value=FX.format_part_dims(None))
@@ -981,6 +981,10 @@ def open_editor(master, result, on_calibration_saved=None):
             st['pending'] = None; st['pv'] = None; st['ruler'] = None; st['ruler_line'] = None
             say('Линейка: кликните две точки на чертеже, чтобы измерить расстояние. Чертёж не меняется.')
             redraw()
+        elif mode_now() == 'hole':
+            st['ruler'] = None; st['ruler_line'] = None; st['pending'] = None; st['pv'] = None
+            say('Окно / паз: кликните внутри или по стенке синего окна (HOLES), чтобы задать точные размеры.')
+            redraw()
         else:
             st['ruler'] = None; st['ruler_line'] = None
             pv = st['pv']
@@ -1074,6 +1078,51 @@ def open_editor(master, result, on_calibration_saved=None):
             st['ruler_line'] = (a, p); st['mm_marks'] = [a, p]
             say('Замер: %.2f мм (ΔX=%.2f, ΔY=%.2f)' % (math.hypot(dx, dy), abs(dx), abs(dy)))
         redraw()
+
+    def edit_hole(p, info):
+        """Окно размеров паза: точные ширина/высота и сдвиг центра. Чертёж меняется только по «Применить»."""
+        dlg = tk.Toplevel(win); dlg.title('Окно / паз: точные размеры'); dlg.transient(win); dlg.resizable(False, False)
+        frm = ttk.Frame(dlg, padding=12); frm.pack(fill='both', expand=True)
+        ttk.Label(frm, text='Текущее окно: %.2f × %.2f мм' % (info['obb_w'], info['obb_h']),
+                  font=('', 11, 'bold')).grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 8))
+        fields = [('Ширина (мм)', '%.2f' % info['obb_w']), ('Высота (мм)', '%.2f' % info['obb_h']),
+                  ('Сдвиг X (мм)', '0'), ('Сдвиг Y (мм)', '0')]
+        vars_ = []; first = None
+        for i, (label, value) in enumerate(fields, start=1):
+            ttk.Label(frm, text=label).grid(row=i, column=0, sticky='w', padx=(0, 10), pady=2)
+            v = tk.StringVar(value=value); vars_.append(v)
+            entry = ttk.Entry(frm, textvariable=v, width=12); entry.grid(row=i, column=1, sticky='ew', pady=2)
+            if first is None: first = entry
+        ttk.Label(frm, text='Введите точные размеры (например, 20,0 × 3,5 под паз фанеры). Отмена правки — клавиша Z.',
+                  foreground='#555', wraplength=330, justify='left').grid(row=5, column=0, columnspan=2, sticky='w', pady=(8, 10))
+        btns = ttk.Frame(frm); btns.grid(row=6, column=0, columnspan=2, sticky='e')
+
+        def apply_hole():
+            vals = [parse_mm(v.get()) for v in vars_]
+            if any(v is None for v in vals):
+                messagebox.showerror('Окно / паз', 'Введите числа в миллиметрах, например 20,0 и 3,5.', parent=dlg); return
+            w, h, ddx, ddy = vals
+            try: text = fx.fix_hole(p, w, h, dx=ddx, dy=ddy)
+            except FX.FixError as e:
+                messagebox.showerror('Окно / паз', str(e), parent=dlg); return
+            dlg.destroy()
+            st['dirty'] = True; refresh_dims(); redraw()
+            say('Готово. %s Для отмены нажмите Z.' % text)
+
+        ttk.Button(btns, text='Применить', command=apply_hole).pack(side='left', padx=(0, 6))
+        ttk.Button(btns, text='Отмена', command=dlg.destroy).pack(side='left')
+        dlg.bind('<Return>', lambda e: apply_hole()); dlg.bind('<Escape>', lambda e: dlg.destroy())
+        dlg.update_idletasks()
+        dlg.geometry('+%d+%d' % (win.winfo_rootx() + max(0, (win.winfo_width() - dlg.winfo_reqwidth()) // 2),
+                                 win.winfo_rooty() + max(0, (win.winfo_height() - dlg.winfo_reqheight()) // 3)))
+        dlg.wait_visibility(); dlg.grab_set(); first.focus_set()
+
+    def hole_click(p):
+        info = fx.hole_at(p)
+        if info is None:
+            say('Кликните внутри или по стенке синего окна (HOLES)')
+            return
+        edit_hole(p, info)
 
     def do_measure(a, b):
         st['measure'] = False
@@ -1194,6 +1243,7 @@ def open_editor(master, result, on_calibration_saved=None):
                 else: a, st['pending'] = st['pending'], None; do_measure(a, p)
             elif mode_now() == 'ruler': ruler_click(p)
             elif mode_now() == 'symmetry': symmetry_click(p)
+            elif mode_now() == 'hole': hole_click(p)
             elif st['await_face'] is not None:
                 p1, p2 = st['await_face']; k = fx.select_face_at(p)
                 if k is None: say('Кликните внутри контура нужной детали.', True)
