@@ -642,6 +642,64 @@ def inner_edge_offset(g, pxc, SC, X0, M, minL_mm=12.0):
     if abs(x) > 0.45: return None
     return x
 
+def path_dir(P, at_end, span=1.2):
+    """Unit direction of a polyline near one of its ends, measured over `span` mm."""
+    P = np.asarray(P, float)
+    if len(P) < 2: return None
+    sl = np.r_[0, np.cumsum(np.hypot(*np.diff(P, axis=0).T))]
+    if sl[-1] < 1e-9: return None
+    if at_end:
+        j = min(max(int(np.searchsorted(sl, max(sl[-1] - span, 0.0), side='right')) - 1, 0), len(P) - 2); v = P[-1] - P[j]
+    else:
+        j = min(max(int(np.searchsorted(sl, min(span, sl[-1]), side='right')), 1), len(P) - 1); v = P[j] - P[0]
+    L = float(np.hypot(*v))
+    return v / L if L > 1e-9 else None
+
+def smooth_join(Pa, Pb, max_deg=35.0):
+    """True when two consecutive pieces meet smoothly; a sharp apex must stay a node, not be merged away."""
+    d1 = path_dir(Pa, True); d2 = path_dir(Pb, False)
+    if d1 is None or d2 is None: return True
+    return abs(turn(d1, d2)) <= max_deg
+
+def line_circle(ln, cen, rad):
+    """Intersections of an infinite line {c,d} with a circle; returns the two points or None."""
+    w = ln['c'] - cen; b = float(w @ ln['d']); cc = float(w @ w) - rad * rad; disc = b * b - cc
+    if disc < 0: return None
+    s = math.sqrt(disc); return ln['c'] + ln['d'] * (-b - s), ln['c'] + ln['d'] * (-b + s)
+
+def trim_arc(A_, q, at_end):
+    """Cut a circular-arc item back to the rim intersection q, dropping any laser nub past it."""
+    xy = A_['cxy']; i = int(np.argmin(np.hypot(*(xy - q).T)))
+    sl = np.r_[0, np.cumsum(np.hypot(*np.diff(xy, axis=0).T))]
+    if at_end:
+        if i >= 3 and sl[-1] - sl[i] <= 2.5: A_['cxy'] = np.vstack([xy[:i], q])
+    else:
+        if len(xy) - i >= 3 and sl[i] <= 2.5: A_['cxy'] = np.vstack([q, xy[i + 1:]])
+
+def step_clean(P):
+    """A short connector that shifts sideways between two near-parallel walls is a crisp step, not a diagonal chamfer."""
+    P = [np.array(q, float) for q in P]; n = len(P); nfix = 0; changed = True
+    while changed and n > 4:
+        changed = False
+        for s0 in range(n):
+            A0, A1, B0, B1 = P[s0 - 1], P[s0], P[(s0 + 1) % n], P[(s0 + 2) % n]
+            la, lb = np.hypot(*(A1 - A0)), np.hypot(*(B1 - B0)); cl = np.hypot(*(B0 - A1))
+            if la < 4.5 or lb < 4.5 or not (0.4 <= cl <= 2.5): continue
+            da, db = (A1 - A0) / la, (B1 - B0) / lb
+            if abs(turn(da, db)) > 22: continue
+            u = da + db; un = np.hypot(*u)
+            if un < 1e-6: continue
+            u = u / un; nv = np.array([-u[1], u[0]]); off = abs((B0 - A1) @ nv)
+            if not (MIN_LEDGE_MM <= off <= MAX_LEDGE_MM): continue
+            cdir = (B0 - A1) / cl
+            if abs(cdir @ u) < 0.35 or abs(cdir @ nv) < 0.15: continue   # already a clean step or a collinear run
+            if abs(u[1]) >= abs(u[0]): m = A1 if A1[1] >= B0[1] else B0
+            else: m = A1 if A1[0] >= B0[0] else B0
+            X1 = m + nv * ((A1 - m) @ nv); X2 = m + nv * ((B0 - m) @ nv)
+            if np.hypot(*(X1 - X2)) < 0.2: continue
+            P[s0] = X1; P[(s0 + 1) % n] = X2; nfix += 1; changed = True; break
+    return np.array(P), nfix
+
 def simplify_contour(P, kc, kp, simp, csimp):
     """Douglas-Peucker with a separate tolerance for smooth-curve vertices.
     kc marks vertices that belong to a fitted curve (C), kp marks raw keypoints (hard splits).
@@ -767,7 +825,7 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
         items = []; st = next((k for k in range(n) if edges[k]['t'] != 'C'), 0); order = [edges[(st + k) % n] for k in range(n)]; cur = None
         for ed in order:
             if ed['t'] == 'C':
-                if cur is not None and cur['t'] == 'C': cur['pts'] = np.r_[cur['pts'], ed['pts'][1:]]; cur['v1'] = ed['v1']
+                if cur is not None and cur['t'] == 'C' and smooth_join(cur['pts'], ed['pts']): cur['pts'] = np.r_[cur['pts'], ed['pts'][1:]]; cur['v1'] = ed['v1']
                 else: cur = dict(ed); items.append(cur)
             else: items.append(ed); cur = ed
         nunion = 0; ch = True
@@ -985,7 +1043,7 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
                         if span >= 100 and mono:
                             r2 = round(r_ / 0.05) * 0.05; na = max(int(abs(ang_[-1] - ang_[0]) * r2 / 0.2), 4); aa = np.linspace(ang_[0], ang_[-1], na + 1)
                             arcp = np.c_[c_[0] + r2 * np.cos(aa), c_[1] + r2 * np.sin(aa)]
-                            arc_it = dict(t='C', v0=run[0]['v0'], v1=run[-1]['v1'], pts=arcp, len=0, fit=False, axis=None, arc=True); narc += 1
+                            arc_it = dict(t='C', v0=run[0]['v0'], v1=run[-1]['v1'], pts=arcp, len=0, fit=False, axis=None, arc=True, cen=np.array(c_, float), rad=float(r2)); narc += 1
                             say('face %d: circular notch R=%.2f mm, %.0f deg, centre (%.2f, %.2f), fit 95%% %.3f mm' % (f['id'], r2, span, c_[0], c_[1], pct(res, 95)))
                             break
                     e0 = float(np.max(np.abs(np.hypot(*(run[0]['pts'] - c_).T) - r_))); e1 = float(np.max(np.abs(np.hypot(*(run[-1]['pts'] - c_).T) - r_)))
@@ -1243,7 +1301,7 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
                 ch = False
                 for k in range(len(it)):
                     a, b = it[k], it[(k + 1) % len(it)]
-                    if a['t'] == 'C' and b['t'] == 'C' and a is not b:
+                    if a['t'] == 'C' and b['t'] == 'C' and a is not b and smooth_join(a['pts'], b['pts']):
                         a['pts'] = np.r_[a['pts'], b['pts'][1:]]; a['v1'] = b['v1']; it.pop((k + 1) % len(it)) if (k + 1) % len(it) > k else it.pop(0); ch = True; break
             say('face %d: %d long near-straight pieces joined into the neighbouring smooth curve' % (fc['id'], n2))
         say('face %d: items after merge/corner rule: %d' % (fc['id'], len(it)))
@@ -1266,7 +1324,7 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
             Qa = Q
             if d_in is not None: Qa = np.r_[Q[0] - d_in * 0.15 * np.arange(12, 0, -1)[:, None], Qa]
             if d_out is not None: Qa = np.r_[Qa, Q[-1] + d_out * 0.15 * np.arange(1, 13)[:, None]]
-            tck, _ = splprep([Qa[:, 0], Qa[:, 1]], s=len(Qa) * 0.05 ** 2, k=3)
+            tck, _ = splprep([Qa[:, 0], Qa[:, 1]], s=len(Qa) * 0.01 ** 2, k=3)   # stiffer spline: a loose fit rounds off sharp notch/step corners
             u = np.linspace(0, 1, 4000); xy = np.array(splev(u, tck)).T
             i0 = int(np.argmin(np.hypot(*(xy - Q[0]).T))); i1 = int(np.argmin(np.hypot(*(xy - Q[-1]).T)))
             if i1 > i0 + 5: xy = xy[i0:i1 + 1]
@@ -1356,6 +1414,11 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
                 p = proj(B_, raw)
                 if B_.get('jogfix') == 'e' and A_['t'] == 'C': p = proj(B_, A_['cxy'][-1])
                 if A_['t'] == 'C':
+                    if A_.get('arc') and A_.get('cen') is not None:
+                        qs = line_circle(B_, A_['cen'], A_['rad'])
+                        if qs is not None:
+                            q_ = min(qs, key=lambda z: np.hypot(*(z - A_['cxy'][-1])))
+                            if np.hypot(*(q_ - A_['cxy'][-1])) < 2.5: p = q_; trim_arc(A_, q_, True)
                     L_ = end_line(A_['cxy'], True)
                     if L_ is not None and abs(L_['d'][0] * B_['d'][1] - L_['d'][1] * B_['d'][0]) > 0.26:
                         q_ = inter(L_, B_)
@@ -1365,6 +1428,11 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
                 p = proj(A_, raw)
                 if B_.get('jogfix') == 's' and B_['t'] == 'C': p = proj(A_, B_['cxy'][0])
                 if B_['t'] == 'C':
+                    if B_.get('arc') and B_.get('cen') is not None:
+                        qs = line_circle(A_, B_['cen'], B_['rad'])
+                        if qs is not None:
+                            q_ = min(qs, key=lambda z: np.hypot(*(z - B_['cxy'][0])))
+                            if np.hypot(*(q_ - B_['cxy'][0])) < 2.5: p = q_; trim_arc(B_, q_, False)
                     L_ = end_line(B_['cxy'], False)
                     if L_ is not None and abs(L_['d'][0] * A_['d'][1] - L_['d'][1] * A_['d'][0]) > 0.26:
                         q_ = inter(L_, A_)
@@ -1386,7 +1454,9 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
                 poly.append(a); kp.append(bool(B_.get('raw')) or bool(it[k - 1].get('raw'))); kc.append(False)
             else:
                 xy = B_['cxy']
-                s3 = np.r_[0, np.cumsum(np.hypot(*np.diff(xy, axis=0).T))]; w0 = np.exp(-s3 / B_.get('wl_s', 1.5))[:, None]; w1 = np.exp(-(s3[-1] - s3) / B_.get('wl_e', 1.5))[:, None]
+                # an arc meets its straight neighbour at the rim, not blended over 1.5 mm into an S
+                wls_ = 0.35 if B_.get('arc') else B_.get('wl_s', 1.5); wle_ = 0.35 if B_.get('arc') else B_.get('wl_e', 1.5)
+                s3 = np.r_[0, np.cumsum(np.hypot(*np.diff(xy, axis=0).T))]; w0 = np.exp(-s3 / wls_)[:, None]; w1 = np.exp(-(s3[-1] - s3) / wle_)[:, None]
                 if B_.get('ext_s'): w0 = w0 * 0; poly.append(a); kp.append(False); kc.append(False)
                 if B_.get('ext_e'): w1 = w1 * 0
                 xy = xy + (a - xy[0]) * w0 + (b - xy[-1]) * w1
@@ -1562,6 +1632,12 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
                 if m.sum() < 6: continue
                 Rm = R[m]
                 c = Rm.mean(0); u_ = np.linalg.svd(Rm - c)[2][0]
+                # rims that share an axis mean an axis-aligned step, not a diagonal chamfer
+                uc = B0 - A1; Lc = float(np.hypot(*uc))
+                if Lc > 0.3 and _axis(uc):
+                    uc = uc / Lc; nc = np.array([-uc[1], uc[0]])
+                    t_ = (Rm - A1) @ uc; d_ = np.abs((Rm - A1) @ nc); near = (t_ > 0.05) & (t_ < Lc - 0.05) & (d_ < 0.45)
+                    if near.sum() >= 4 and pct(d_[near], 95) < 0.18: u_ = uc; c = A1 + uc * (Lc / 2)
                 if np.ptp((Rm - c) @ u_) < 0.45: continue
                 cr1 = da[0] * u_[1] - da[1] * u_[0]; cr2 = u_[0] * db[1] - u_[1] * db[0]
                 if abs(cr1) < 0.2 or abs(cr2) < 0.2: continue
@@ -1585,6 +1661,9 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
     for fc in faces:
         Q, nf = (fc['poly'], 0) if os.environ.get('NOXL') else xline_clean(fc['poly'])
         if nf: fc['poly'] = Q; say('face %d: %d short jogs/kinks replaced by intersection of the neighbouring straight edges' % (fc['id'], nf))
+    for fc in faces:
+        Q, nf = step_clean(fc['poly'])
+        if nf: fc['poly'] = Q; say('face %d: %d diagonal connector(s) turned into a crisp step' % (fc['id'], nf))
     for fc in faces:
         P = fc['poly'].copy(); done = []
         if fc['id'] in KEPT_T: say('face %d: has a genuinely slanted short edge, so it is not mirrored' % fc['id']); continue
