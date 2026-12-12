@@ -994,9 +994,7 @@ def open_editor(master, result, on_calibration_saved=None):
 
     def refresh_dims():
         p = st.get('hover')
-        try: info = fx.inspect_at(p) if p is not None else None
-        except Exception: info = None
-        dims_var.set(FX.format_part_dims(info))
+        dims_var.set(FX.format_part_dims(fx.inspect_at(p) if p is not None else None))
 
     def update_dims(ev):
         st['hover'] = to_mm(ev)
@@ -1115,8 +1113,8 @@ def open_editor(master, result, on_calibration_saved=None):
 
     def on_release(ev):
         st['drag'] = None
-        if st['moved']: return
-        p = to_mm(ev)
+        p = to_mm(ev); st['hover'] = p
+        if st['moved']: refresh_dims(); return
         try:
             if st['calib'] is not None: do_calibration_click(p)
             elif st['measure']:
@@ -1140,7 +1138,7 @@ def open_editor(master, result, on_calibration_saved=None):
             st['pending'] = None; say(str(e), True)
         except Exception as e:
             st['pending'] = None; say('Не удалось: %s' % e, True)
-        redraw()
+        refresh_dims(); redraw()
 
     def do_undo():
         say('Правка отменена.' if fx.undo() else 'Отменять нечего.', False); st['pending'] = None; st['pv'] = None; st['dirty'] = True; refresh_flags(); redraw(); refresh_dims()
@@ -1167,6 +1165,7 @@ def open_editor(master, result, on_calibration_saved=None):
         win.destroy()
 
     cv.bind('<MouseWheel>', on_wheel); cv.bind('<Button-4>', on_wheel); cv.bind('<Button-5>', on_wheel)
+    cv.bind('<Motion>', on_motion)
     cv.bind('<ButtonPress-1>', on_press); cv.bind('<B1-Motion>', on_motion); cv.bind('<ButtonRelease-1>', on_release)
     cv.bind('<Configure>', lambda e: later())
     for seq in ('<Return>', '<KP_Enter>'): win.bind(seq, lambda e: apply_preview())
