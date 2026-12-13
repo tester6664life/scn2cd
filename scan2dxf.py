@@ -45,18 +45,15 @@ from s2d.geom import (
     turn,
     wmed,
 )
-
-
-def imread_u(path, flag=cv2.IMREAD_GRAYSCALE):
-    """cv2.imread that also works for non-ASCII paths (Windows)."""
-    try: buf = np.fromfile(path, dtype=np.uint8)
-    except OSError: return None
-    return cv2.imdecode(buf, flag) if buf.size else None
-
-def imwrite_u(path, img):
-    ok, enc = cv2.imencode(os.path.splitext(path)[1] or '.png', img)
-    if ok: enc.tofile(path)
-    return ok
+from s2d.dxf_io import (
+    dedup_points,
+    dxf,
+    imread_u,
+    imwrite_u,
+    render_overlay,
+    save_s2d,
+    snap_points,
+)
 
 LAST_MODE = None   # 'lines' or 'silhouette' after convert()
 MIN_PART_MM2 = 600.0   # auto mode: line-mode result is trusted only if its largest part is at least this big
@@ -1633,24 +1630,9 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
     say('tabs (uncut bridges 0.35-2.6 mm): %d, widths mm: %s' % (len(tabs), np.round(sorted(t[3] for t in tabs), 2).tolist()))
     say('longer unlit stretches (>2.6 mm, for review): %d %s' % (len(longgaps), [(t[0], np.round(t[4], 1).tolist(), round(t[3], 1)) for t in longgaps]))
     # ---------- DXF ----------
-    R = lambda P: np.round(np.asarray(P) / STEP) * STEP
-    def dedup(p):
-        o = [p[0]]
-        for q in p[1:]:
-            if np.hypot(*(q - o[-1])) > 0.04: o.append(q)
-        if np.hypot(*(o[0] - o[-1])) < 0.04: o.pop()
-        return np.array(o)
-    def dxf(path, layers, ents):
-        o = ['0', 'SECTION', '2', 'HEADER', '9', '$ACADVER', '1', 'AC1009', '9', '$INSUNITS', '70', '4', '0', 'ENDSEC', '0', 'SECTION', '2', 'TABLES', '0', 'TABLE', '2', 'LTYPE', '70', '1', '0', 'LTYPE', '2', 'CONTINUOUS', '70', '0', '3', 'Solid line', '72', '65', '73', '0', '40', '0.0', '0', 'ENDTAB', '0', 'TABLE', '2', 'LAYER', '70', str(len(layers))]
-        for nme, col in layers: o += ['0', 'LAYER', '2', nme, '70', '0', '62', str(col), '6', 'CONTINUOUS']
-        o += ['0', 'ENDTAB', '0', 'ENDSEC', '0', 'SECTION', '2', 'ENTITIES']
-        for layer, pts, closed in ents:
-            o += ['0', 'POLYLINE', '8', layer, '66', '1', '10', '0.0', '20', '0.0', '30', '0.0', '70', '1' if closed else '0']
-            for q in pts: o += ['0', 'VERTEX', '8', layer, '10', '%.3f' % q[0], '20', '%.3f' % q[1], '30', '0.0']
-            o += ['0', 'SEQEND', '8', layer]
-        o += ['0', 'ENDSEC', '0', 'EOF']; open(path, 'w').write('\n'.join(o) + '\n')
+    R = lambda P: snap_points(P, STEP)
     ents = []
-    for fc in faces: ents.append(('CUT', dedup(R(fc['poly'])), True))
+    for fc in faces: ents.append(('CUT', dedup_points(R(fc['poly'])), True))
     for h in holes: ents.append(('HOLES', R(h), True))
     for t in tabs:
         a, b = R(t[1]), R(t[2])
@@ -1671,30 +1653,14 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
     pickle.dump(dict(faces=faces, holes=holes, tabs=tabs, longgaps=longgaps, M=M, X0=X0, SC=SC), open(out + '/B.pkl', 'wb'))
     # data for the interactive contour editor (scan2dxf_fix): measured pixel contour of every face in DXF mm + half-size scan as background
     try:
-        with open(out + '/' + prefix + '.s2d', 'wb') as fh_:
-            np.savez_compressed(fh_, SC=SC, M=M, X0=X0, OFF=OFF, SX=SX, SY=SY, bg=cv2.resize(g, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA),
-                                ids=np.array([f_['id'] for f_ in faces0]), **{'c%d' % f_['id']: to_mm(pxc[f_['id']]).astype(np.float32) for f_ in faces0})
+        save_s2d(out + '/' + prefix + '.s2d', g, SC=SC, M=M, X0=X0, OFF=OFF, SX=SX, SY=SY,
+                 ids=[f_['id'] for f_ in faces0],
+                 contours={f_['id']: to_mm(pxc[f_['id']]) for f_ in faces0})
     except Exception as e_:
         print('editor data not saved:', e_)
     open(out + '/' + prefix + '_report.txt', 'w', encoding='utf-8').write('\n'.join(rep))
     # ---------- overlay ----------
-    try:
-        f3 = 5; sm = cv2.cvtColor(cv2.resize(g, (g.shape[1] // f3, g.shape[0] // f3), interpolation=cv2.INTER_AREA), cv2.COLOR_GRAY2BGR)
-        big = cv2.resize(sm, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR); s = 2.0 / f3
-        for fc in faces: cv2.polylines(big, [np.round(to_px(R(fc['poly'])) * s).astype(np.int32)], True, (0, 0, 255), 1, cv2.LINE_AA)
-        for h in holes: cv2.polylines(big, [np.round(to_px(h) * s).astype(np.int32)], True, (255, 0, 0), 1, cv2.LINE_AA)
-        for t in tabs: cv2.circle(big, tuple(np.round(to_px(t[4])[0] * s).astype(int)), 6, (0, 160, 0), 1, cv2.LINE_AA)
-        for t in longgaps: cv2.circle(big, tuple(np.round(to_px(t[4])[0] * s).astype(int)), 9, (255, 0, 255), 1, cv2.LINE_AA)
-        imwrite_u(out + '/' + prefix + '_overlay.png', big)
-        for zi, z_ in enumerate([q for q in __import__('os').environ.get('ZOOMS', '').split(';') if q]):
-            zx, zy = map(float, z_.split(',')); cx, cy = np.round(to_px(np.array([zx, zy]))[0]).astype(int); hw = int(float(__import__("os").environ.get("ZW", 4.5)) * SC)
-            crop = cv2.cvtColor(g[max(cy - hw, 0):cy + hw, max(cx - hw, 0):cx + hw], cv2.COLOR_GRAY2BGR); crop = cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-            for fc in faces:
-                pp = (to_px(R(fc['poly'])) - [max(cx - hw, 0), max(cy - hw, 0)]) * 3
-                cv2.polylines(crop, [np.round(pp).astype(np.int32)], True, (0, 0, 255), 1, cv2.LINE_AA)
-            imwrite_u(out + '/zoom%d.png' % zi, crop)
-    except Exception as e_:
-        say('overlay not created: %s' % e_)
+    render_overlay(out, prefix, g, faces, holes, tabs, longgaps, to_px, R, SC, say=say)
 
 
 
