@@ -49,6 +49,32 @@ def _walk(widget):
         yield from _walk(child)
 
 
+def test_compute_window_box_full_hd_keeps_preferred_size():
+    w, h, x, y, min_w, min_h = scan2dxf_app.compute_window_box(1040, 700, 1920, 1080, preferred_w=1120, preferred_h=800)
+
+    assert (w, h) == (1120, 800)
+    assert (x, y) == ((1920 - 1120) // 2, (1080 - 800) // 2)
+    assert (min_w, min_h) == (1040, 700)
+
+
+def test_compute_window_box_compact_screen_clamps_height_and_keeps_window_inside():
+    w, h, x, y, min_w, min_h = scan2dxf_app.compute_window_box(1040, 700, 1280, 720, preferred_h=800)
+
+    assert h == 720 - 88
+    assert y >= 0
+    assert y + h <= 720
+    assert w <= 1280 - 40
+    assert (min_w, min_h) == (1040, h)
+
+
+def test_compute_window_box_large_content_wins_over_preferred_width():
+    w, h, x, y, min_w, min_h = scan2dxf_app.compute_window_box(1600, 700, 1920, 1080, preferred_w=1040)
+
+    assert w == 1600
+    assert x == (1920 - 1600) // 2
+    assert min_w == 1600
+
+
 def test_calibration_status_for_default_scales():
     text, calibrated = scan2dxf_app.format_calibration_status(1.0, 1.0)
 
@@ -232,6 +258,100 @@ def test_open_editor_background_toggle_and_ruler_mode_live(tmp_path):
         editor['handlers']['update_dims'](types.SimpleNamespace(x=editor['st']['w'] // 2, y=editor['st']['h'] // 2))
         assert editor['dims_var'].get().startswith('Деталь 1/1')
         assert editor['dims_label'].winfo_width() >= 0
+    finally:
+        if win is not None:
+            win.destroy()
+        root.destroy()
+
+
+def _widget_text(widget):
+    try:
+        return str(widget.cget('text'))
+    except Exception:
+        return None
+
+
+def _assert_inside(win, widget):
+    assert widget.winfo_ismapped(), widget
+    x = widget.winfo_rootx() - win.winfo_rootx()
+    y = widget.winfo_rooty() - win.winfo_rooty()
+    assert x >= 0 and y >= 0, (widget, x, y)
+    assert x + widget.winfo_width() <= win.winfo_width(), (widget, x, widget.winfo_width(), win.winfo_width())
+    assert y + widget.winfo_height() <= win.winfo_height(), (widget, y, widget.winfo_height(), win.winfo_height())
+
+
+def _assert_texts_inside(win, texts):
+    widgets = list(_walk(win))
+    for text in texts:
+        matches = [w for w in widgets if _widget_text(w) == text and w.winfo_ismapped()]
+        assert matches, 'not visible: %s' % text
+        _assert_inside(win, matches[0])
+
+
+@live_tk
+def test_run_gui_action_buttons_fit_inside_window_on_both_tabs(tmp_path, monkeypatch):
+    import tkinter as tk
+    from tkinter import ttk
+
+    monkeypatch.setattr(scan2dxf_app, 'SETTINGS_FILE', str(tmp_path / 'settings.json'))
+    try:
+        root = scan2dxf_app.run_gui(start_mainloop=False)
+    except tk.TclError as exc:
+        pytest.skip('Tk unavailable: %s' % exc)
+    try:
+        root.update_idletasks()
+        root.update()
+        nb = [w for w in _walk(root) if isinstance(w, ttk.Notebook)][0]
+
+        nb.select(0)
+        root.update_idletasks()
+        root.update()
+        _assert_texts_inside(root, ['Преобразовать в DXF', 'Добавить…', 'Папка…', 'Очистить', 'Выбрать…',
+                                    'Редактор контура и масштаба…', 'Открыть DXF', 'Открыть папку'])
+
+        nb.select(1)
+        root.update_idletasks()
+        root.update()
+        _assert_texts_inside(root, ['Калибровка X/Y…', 'Сброс', '? Подсказка',
+                                    'Редактор контура и масштаба…', 'Открыть DXF', 'Открыть папку'])
+    finally:
+        root.destroy()
+
+
+@live_tk
+def test_open_editor_toolbar_and_status_fit_inside_window(tmp_path):
+    import numpy as np
+    import tkinter as tk
+
+    import scan2dxf_fix
+
+    square = np.array([[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]])
+    dxf = tmp_path / 'part.dxf'
+    s2d = tmp_path / 'part.s2d'
+    scan2dxf_fix.write_dxf(str(dxf), ['0', 'SECTION', '2', 'ENTITIES'],
+                           [dict(layer='CUT', pts=square.copy(), closed=True)])
+    with open(s2d, 'wb') as fh:
+        np.savez_compressed(fh, SC=10.0, M=np.eye(2), X0=np.zeros(2), OFF=0.3, SX=1.0, SY=1.0,
+                            bg=np.zeros((4, 4), np.uint8), ids=np.array([0]), c0=square.copy())
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip('Tk unavailable: %s' % exc)
+    win = None
+    try:
+        editor = scan2dxf_app.open_editor(root, dict(name='part', dxf=str(dxf), s2d=str(s2d), rot_deg=0))
+        win = editor['win']
+        win.update_idletasks()
+        win.update()
+
+        _assert_texts_inside(win, ['Применить  (Enter)', 'Отмена  (Esc)', 'Отменить правку  (Z)',
+                                   'Следующий участок  (N)', 'Калибровка X/Y', 'Сохранить  (Ctrl+S)',
+                                   'Показать всё  (F)', 'Подложка  (B)'])
+        _assert_inside(win, editor['dims_label'])
+
+        status_hints = [w for w in _walk(win) if str(_widget_text(w) or '').startswith('Колесо: масштаб')]
+        assert status_hints, 'status hint missing'
+        _assert_inside(win, status_hints[0])
     finally:
         if win is not None:
             win.destroy()

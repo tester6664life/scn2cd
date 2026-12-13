@@ -387,6 +387,7 @@ class Fixer:
         self.face_of = {}
         for k in self.cut: self.face_of[k] = self._match(self.ents[k]['pts'])
         self.undo_stack = []; self.ops = []; self._pyr = None; self.active = None
+        self.preview_axis = None
 
     # ---- привязка многоугольника DXF к измеренному контуру ----
     def _match(self, poly):
@@ -481,7 +482,11 @@ class Fixer:
         return mid + out_n * self.OFF, dv
 
     def _push_undo(self, k, old, op):
+        self.preview_axis = None
         self.undo_stack.append((k, old, op)); self.ops.append(op)
+
+    def clear_preview(self):
+        self.preview_axis = None
 
     # ---- правка 1: прямая по двум точкам ----
     def fix_line(self, p1, p2):
@@ -788,7 +793,7 @@ class Fixer:
 
     def preview(self, p1, p2=None, mode='auto'):
         """что получится, без применения. -> (вид, сообщение, k, старый многоугольник, новый многоугольник)"""
-        n0 = len(self.undo_stack); k0 = None
+        self.preview_axis = None
         kind, msg = self.fix_auto(p1, p2, mode)
         k, old, op = self.undo_stack[-1]; new = self.ents[k]['pts'].copy()
         self.undo()
@@ -830,6 +835,7 @@ class Fixer:
         new = mirror_polygon_half(old, keep_pt, o, u)
         text = 'Симметрия: отражена половина, вершин %d → %d.' % (len(old), len(new))
         if preview:
+            self.preview_axis = (np.asarray(o, float).copy(), np.asarray(u, float).copy())
             return dict(kind='symmetry', text=text, k=k, old=old, new=new, axis=(o, u))
         self.ents[k]['pts'] = new
         self._push_undo(k, old, dict(type='symmetry', keep=[float(x) for x in keep_pt],
@@ -1008,6 +1014,7 @@ class Fixer:
         return keep[:limit]
 
     def undo(self):
+        self.preview_axis = None
         if not self.undo_stack: return False
         k, old, op = self.undo_stack.pop(); self.ops.pop()
         if k == -1:                                   # откат масштаба
@@ -1081,6 +1088,22 @@ class Fixer:
                 cv2.line(im, tuple(np.round(tov(a)[0]).astype(int)), tuple(np.round(tov(b)[0]).astype(int)), (90, 0, 140), 1, cv2.LINE_AA)
             for a, b in preview.get('new', []):
                 cv2.line(im, tuple(np.round(tov(a)[0]).astype(int)), tuple(np.round(tov(b)[0]).astype(int)), (0, 170, 0), 3, cv2.LINE_AA)
+            if self.preview_axis is not None:                # ось симметрии: только в предпросмотре, в DXF не попадает
+                o, u = self.preview_axis
+                u = np.asarray(u, float); nu = float(np.hypot(*u))
+                if nu > 1e-12:
+                    u = u / nu; o = np.asarray(o, float)
+                    corners = np.array([self.view_to_mm(0, 0, cx, cy, z, w, h), self.view_to_mm(w, 0, cx, cy, z, w, h),
+                                        self.view_to_mm(0, h, cx, cy, z, w, h), self.view_to_mm(w, h, cx, cy, z, w, h)])
+                    ts = (corners - o) @ u
+                    a, b = tov(o + u * ts.min())[0], tov(o + u * ts.max())[0]
+                    d = b - a; length = float(np.hypot(*d))
+                    if length > 1.0:
+                        d = d / length; t = 0.0
+                        while t < length:
+                            p0, p1 = a + d * t, a + d * min(t + 10.0, length)
+                            cv2.line(im, tuple(np.round(p0).astype(int)), tuple(np.round(p1).astype(int)), (0, 140, 255), 2, cv2.LINE_AA)
+                            t += 18.0
         for m in marks:
             q = tov(np.array(m))[0]; cv2.circle(im, (int(q[0]), int(q[1])), 6, (0, 170, 0), 2, cv2.LINE_AA)
         return im
