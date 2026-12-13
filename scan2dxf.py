@@ -639,7 +639,7 @@ def inner_edge_offset(g, pxc, SC, X0, M, minL_mm=12.0):
             res.append(offs[i0 - 1] + (lev - prof[i0 - 1]) * (offs[i0] - offs[i0 - 1]) / (prof[i0] - prof[i0 - 1]))
     if len(res) < 4: return None
     x = float(np.median(res))
-    if abs(x) > 0.45: return None
+    if abs(x) > 0.70: return None   # accept wider burnt grooves (~1.1 mm), reject implausible measurements
     return x
 
 def path_dir(P, at_end, span=1.2):
@@ -774,6 +774,9 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
         if xin is not None:
             say('burnt line: inner edge is %.2f mm from the skeleton (centre) -> outline moved there' % xin)
             OFF = xin - KERF
+        else:
+            # unmeasured inner edge: stay on the part side of the skeleton, never flip outward
+            OFF = -0.5 / SC - KERF
     def fit_edge(pts, sgn, d0, L, force=None, fdev=0.45):
         if L < 0.8: return None
         tr = max(1, min(int(0.25 / 0.045), len(pts) // 4)); P = pts[tr:len(pts) - tr] if len(pts) > 2 * tr + 3 else pts
@@ -1856,7 +1859,9 @@ def find_crosses_any(g):
     for i in range(len(c)):
         for j in range(i + 1, len(c)):
             d = np.hypot(*(c[i][0] - c[j][0]))
-            if 1500 < d < 3600 and abs(c[i][1] - c[j][1]) < 60:
+            dx = abs(c[i][0][0] - c[j][0][0]); dy = abs(c[i][0][1] - c[j][0][1])
+            # the ruler may be tilted: accept up to 15 deg instead of demanding a horizontal pair
+            if 1500 < d < 3600 and dx > 0 and dy <= dx * math.tan(math.radians(15.0)) + 10:
                 sc_ = abs(d - 2362)
                 if best is None or sc_ < best[0]: best = (sc_, c[i][0], c[j][0])
     if best is None: raise SystemExit('cross marks not found (%d candidates)' % len(c))
