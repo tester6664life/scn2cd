@@ -334,6 +334,43 @@ def test_open_editor_hover_updates_dims_at_real_canvas_coordinates(tmp_path):
 
 
 @live_tk
+def test_open_editor_has_hole_size_mode_live(tmp_path):
+    import numpy as np
+    import tkinter as tk
+    from tkinter import ttk
+
+    import scan2dxf_fix
+
+    cut = np.array([[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]])
+    hole = np.array([[25.0, 18.0], [35.0, 18.0], [35.0, 22.0], [25.0, 22.0]])
+    dxf = tmp_path / 'holes.dxf'
+    s2d = tmp_path / 'holes.s2d'
+    scan2dxf_fix.write_dxf(str(dxf), ['0', 'SECTION', '2', 'ENTITIES'],
+                           [dict(layer='CUT', pts=cut, closed=True), dict(layer='HOLES', pts=hole, closed=True)])
+    with open(s2d, 'wb') as fh:
+        np.savez_compressed(fh, SC=10.0, M=np.eye(2), X0=np.zeros(2), OFF=0.3, SX=1.0, SY=1.0,
+                            bg=np.zeros((4, 4), np.uint8), ids=np.array([0]), c0=cut)
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip('Tk unavailable: %s' % exc)
+    win = None
+    try:
+        editor = scan2dxf_app.open_editor(root, dict(name='holes', dxf=str(dxf), s2d=str(s2d), rot_deg=0))
+        win = editor['win']
+        win.update_idletasks()
+        win.update()
+
+        combos = [w for w in _walk(win) if isinstance(w, ttk.Combobox)]
+        assert any('Окно / паз (размер)' in tuple(w.cget('values')) for w in combos)
+        assert editor['fx'].hole_at((30.0, 20.0)) is not None
+    finally:
+        if win is not None:
+            win.destroy()
+        root.destroy()
+
+
+@live_tk
 def test_open_editor_dims_label_fits_and_has_symmetry_mode_live(tmp_path):
     import types
 

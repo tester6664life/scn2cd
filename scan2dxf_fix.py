@@ -172,6 +172,20 @@ def is_simple(P):
 def rnd(P): return np.round(np.asarray(P, float) / STEP) * STEP
 
 
+def _near_horizontal_axis(pts):
+    """Направление ближней к горизонтали оси окна: по самому длинному ребру выпуклой оболочки.
+    Для прямоугольника, повёрнутого на 75 градусов, это будет перпендикуляр к длинной стороне."""
+    H = _convex_hull(np.asarray(pts, float))
+    if len(H) < 2: return np.array([1.0, 0.0])
+    best = None
+    for i in range(len(H)):
+        d = H[(i + 1) % len(H)] - H[i]; L = float(np.hypot(*d))
+        if best is None or L > best[0]: best = (L, d)
+    u = best[1] / max(best[0], 1e-12)
+    if abs(u[0]) < abs(u[1]): u = np.array([-u[1], u[0]])
+    return -u if u[0] < 0 else u
+
+
 def _polygon_centroid(P):
     """Центр площади многоугольника (не среднее вершин: у плотных участков контура среднее смещается)."""
     P = np.asarray(P, float)
@@ -889,6 +903,51 @@ class Fixer:
             info['hole_w'] = float(hi2[0] - lo2[0]); info['hole_h'] = float(hi2[1] - lo2[1])
         return info
 
+    # ---- правка внутреннего окна (HOLES) по точным размерам ----
+    def hole_at(self, pt_mm, tol_mm=3.0):
+        """Внутреннее окно (HOLES) под точкой: наименьшее по площади, содержащее точку, иначе ближайшая стенка в пределах tol_mm.
+        -> dict(ent_idx, cx, cy, w, h, obb_w, obb_h, tilt_deg, pts) или None"""
+        p = np.asarray(pt_mm, float)
+        best = None
+        for k, e in enumerate(self.ents):
+            if e['layer'] != 'HOLES' or len(e['pts']) < 3: continue
+            P = e['pts']
+            if not inside(p, P): continue
+            area = abs(float(np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1]))) * 0.5
+            if best is None or area < best[0]: best = (area, k)
+        if best is None:
+            for k, e in enumerate(self.ents):
+                if e['layer'] != 'HOLES' or len(e['pts']) < 3: continue
+                d = self._poly_dist(p, e['pts'])
+                if d <= tol_mm and (best is None or d < best[0]): best = (d, k)
+        if best is None: return None
+        P = self.ents[best[1]]['pts']; lo, hi = P.min(0), P.max(0)
+        obb_w, obb_h, tilt = min_area_dims(P)
+        return dict(ent_idx=best[1], cx=float((lo[0] + hi[0]) / 2), cy=float((lo[1] + hi[1]) / 2),
+                    w=float(hi[0] - lo[0]), h=float(hi[1] - lo[1]), obb_w=obb_w, obb_h=obb_h, tilt_deg=tilt, pts=P.copy())
+
+    def fix_hole(self, pt_mm, width, height, dx=0.0, dy=0.0):
+        """Задать окну (HOLES) точные размеры width × height и сдвинуть центр на (dx, dy). -> сообщение"""
+        vals = (width, height, dx, dy)
+        if not all(isinstance(v, (int, float, np.integer, np.floating)) and math.isfinite(float(v)) for v in vals):
+            raise FixError('Размеры окна должны быть конечными числами: ширина, высота, сдвиг X и сдвиг Y.')
+        width, height, dx, dy = float(width), float(height), float(dx), float(dy)
+        if width < 0.2 or height < 0.2:
+            raise FixError('Размеры окна должны быть не меньше 0.2 мм: проверьте ширину и высоту (например, 20,0 и 3,5).')
+        info = self.hole_at(pt_mm)
+        if info is None: raise FixError('В этом месте нет внутреннего окна (HOLES)')
+        k = info['ent_idx']; c = np.array([info['cx'] + dx, info['cy'] + dy], float)
+        a, b = width / 2.0, height / 2.0
+        if info['tilt_deg'] <= 3.0:
+            new = np.array([[c[0] - a, c[1] - b], [c[0] + a, c[1] - b], [c[0] + a, c[1] + b], [c[0] - a, c[1] + b]])
+        else:
+            u = _near_horizontal_axis(info['pts']); v = np.array([-u[1], u[0]])
+            new = np.array([c - u * a - v * b, c + u * a - v * b, c + u * a + v * b, c - u * a + v * b])
+        new = rnd(new)
+        old = self.ents[k]['pts'].copy(); self.ents[k]['pts'] = new
+        self._push_undo(k, old, dict(type='hole', pt=[float(info['cx']), float(info['cy'])], w=width, h=height, dx=dx, dy=dy))
+        return 'Окно обновлено: %.2f × %.2f мм' % (width, height)
+
     def scale(self, fx, fy=None):
         """умножить чертёж по осям на fx/fy (подгонка масштаба по контрольному размеру); данные скана подгоняются так, чтобы всё осталось на месте"""
         if fy is None: fy = fx
@@ -969,6 +1028,7 @@ class Fixer:
                 elif op['type'] == 'corner': self.fix_corner(op['p'])
                 elif op['type'] == 'arc': self.fix_arc(op['p1'], op.get('p2'))
                 elif op['type'] == 'symmetry': self.fix_symmetry(op['keep'], op.get('axis'))
+                elif op['type'] == 'hole': self.fix_hole(op['pt'], op['w'], op['h'], dx=op.get('dx', 0.0), dy=op.get('dy', 0.0))
                 elif op['type'] == 'scale': self.scale(*_op_factors(op))
                 ok += 1
             except FixError:
