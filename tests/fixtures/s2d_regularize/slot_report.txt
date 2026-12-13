@@ -1,0 +1,13 @@
+axis angles: H -0.047 deg (3 segs), V -0.081 deg (2 segs) -> shear 0.035 deg
+burnt line: inner edge is -0.11 mm from the skeleton (centre) -> outline moved there
+face 2: DP vertices 8, items 8 (S 8, C 0, axis-fitted 8)
+slot-like widths: 1 found; common slot width 4.29 mm; values [4.29]
+face 2: items after merge/corner rule: 8
+chamfers collapsed to sharp 90-degree corners: 0
+face 2 symmetry: no x-symmetry (91% match, p95 3.23); no y-symmetry (85% match, p95 6.46)
+hole in face 2: 52.12 x 30.10 mm at (34.67, -37.29)
+hole in face 2: 12.20 x 7.76 mm at (22.65, -37.05)
+tabs (uncut bridges 0.35-2.6 mm): 1, widths mm: [0.4]
+longer unlit stretches (>2.6 mm, for review): 0 []
+DXF written: 1 closed CUT contours, 2 holes, 1 tabs
+face 2: perimeter 187 mm, deviation from scan line: median 0.15, 95% 0.19, max 0.27 mm

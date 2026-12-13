@@ -1,0 +1,17 @@
+axis angles: H 0.000 deg (3 segs), V 0.000 deg (0 segs) -> shear 0.000 deg
+face 2: circular notch R=1.60 mm, 174 deg, centre (5.90, -40.10), fit 95% 0.142 mm
+face 2: circular notch R=2.05 mm, 175 deg, centre (35.70, -23.07), fit 95% 0.023 mm
+face 2: 2 chains of curve fragments re-fitted as smooth curves
+face 2: stop ledge 0.80 mm (slanted piece) made a square step
+face 2: stop ledge 0.80 mm (slanted piece) made a square step
+face 2: DP vertices 27, items 20 (S 16, C 4, axis-fitted 14)
+slot-like widths: 0 found; common slot width None mm; values []
+face 2: items after merge/corner rule: 20
+chamfers collapsed to sharp 90-degree corners: 0
+face 2: contour simplified 97 -> 48 vertices (eps 0.15 mm)
+face 2: smooth curve runs simplified at eps 0.03 mm
+face 2 symmetry: no x-symmetry (57% match, p95 9.86); no y-symmetry (84% match, p95 1.75)
+tabs (uncut bridges 0.35-2.6 mm): 0, widths mm: []
+longer unlit stretches (>2.6 mm, for review): 0 []
+DXF written: 1 closed CUT contours, 0 holes, 0 tabs
+face 2: perimeter 177 mm, deviation from scan line: median 0.07, 95% 0.09, max 0.19 mm
