@@ -1,0 +1,11 @@
+axis angles: H -0.143 deg (2 segs), V -0.187 deg (2 segs) -> shear 0.044 deg
+face 1: DP vertices 4, items 4 (S 4, C 0, axis-fitted 4)
+slot-like widths: 0 found; common slot width None mm; values []
+face 1: items after merge/corner rule: 4
+chamfers collapsed to sharp 90-degree corners: 0
+face 1 symmetry: x-axis at 29.90 mm (100% matched, 95% dist 0.04 mm): kept upper/right half; y-axis at -30.30 mm (100% matched, 95% dist 0.05 mm): kept upper/right half
+hole in face 1: 32.98 x 24.98 mm at (29.86, -30.27)
+tabs (uncut bridges 0.35-2.6 mm): 0, widths mm: []
+longer unlit stretches (>2.6 mm, for review): 0 []
+DXF written: 1 closed CUT contours, 1 holes, 0 tabs
+face 1: perimeter 120 mm, deviation from scan line: median 0.02, 95% 0.06, max 0.09 mm
