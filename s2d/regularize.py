@@ -318,7 +318,11 @@ def build_nodes_and_contour(faces, OFF, say=None):
                 v = Pp[-1] - Pp[max(np.searchsorted(sl_, sl_[-1] - 2.0), 0)]
                 if abs(turn(v / max(np.hypot(*v), 1e-9), do)) > 25:
                     do = None
-            return make_curve(c_, fc['sgn'], OFF, di, do)
+            xy = make_curve(c_, fc['sgn'], OFF, di, do, fc.get('C'))
+            if xy is None:
+                # too few unique points for a spline: keep the engine's straight-run result
+                xy = make_curve(c_, fc['sgn'], OFF, di, do, fc.get('C'), min_unique=2)
+            return np.array([Pp[0], Pp[-1]]) if xy is None else xy
 
         for k_ in range(m):
             if it[k_]['t'] == 'C':
