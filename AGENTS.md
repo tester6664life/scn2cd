@@ -10,5 +10,6 @@ Rules for future sessions:
 - Never push to `main`. Work on a branch and open a Pull Request.
 - Do not break the Windows flow: `Установка.bat`, `Запуск.bat` and `ИНСТРУКЦИЯ.txt` stay valid and in Russian.
 - Keep core logic importable without tkinter or a display, so it stays testable on headless Linux.
+- Every new window or modal dialog in `scan2dxf_app.py` MUST call `fit_window_geometry(...)` so no controls are clipped or hidden off-screen.
 - New behaviour goes into the core modules and is covered by a test in `tests/`.
 - Before finishing run `ruff check .` and `pytest`; both must pass.

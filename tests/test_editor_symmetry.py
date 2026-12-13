@@ -87,6 +87,72 @@ def test_fix_symmetry_preview_leaves_state_unchanged(tmp_path):
     assert res['new'][:, 0].max() < 40.2
 
 
+def test_fix_symmetry_preview_sets_preview_axis(tmp_path):
+    pts = _damaged_house()
+    fx = _fixer(tmp_path, [('CUT', pts)])
+
+    res = fx.fix_symmetry((10.0, 15.0), preview=True)
+
+    assert fx.preview_axis is not None
+    origin, direction = fx.preview_axis
+    assert np.allclose(origin, res['axis'][0])
+    assert np.allclose(direction, res['axis'][1])
+    assert abs(direction[0]) < 0.02
+    assert abs(abs(direction[1]) - 1.0) < 0.02
+    assert np.array_equal(fx.ents[0]['pts'], pts)
+
+
+def test_render_draws_dashed_axis_only_with_preview(tmp_path):
+    pts = _damaged_house()
+    fx = _fixer(tmp_path, [('CUT', pts)])
+    fx.fix_symmetry((10.0, 15.0), preview=True)
+    preview = dict(old=[], new=[])
+
+    with_axis = fx.render(20.0, 15.0, 8.0, 240, 240, preview=preview, show_bg=False)
+    fx.clear_preview()
+    without_axis = fx.render(20.0, 15.0, 8.0, 240, 240, preview=preview, show_bg=False)
+
+    assert np.any(np.any(with_axis != without_axis, axis=2))
+    axis_px = (with_axis[:, :, 0] < 80) & (with_axis[:, :, 1] > 100) & (with_axis[:, :, 2] > 200)
+    assert axis_px.sum() > 20
+    rows = np.where(axis_px.any(axis=1))[0]
+    assert len(rows) > 1 and np.any(np.diff(rows) > 1)          # пунктир, а не сплошная линия
+
+
+def test_apply_cancel_and_undo_clear_preview_axis(tmp_path):
+    pts = _damaged_house()
+    fx = _fixer(tmp_path, [('CUT', pts)])
+    fx.fix_symmetry((10.0, 15.0), preview=True)
+    assert fx.preview_axis is not None
+
+    fx.clear_preview()
+    assert fx.preview_axis is None
+
+    fx.fix_symmetry((10.0, 15.0), preview=True)
+    assert fx.preview_axis is not None
+    fx.fix_symmetry((10.0, 15.0))
+    assert fx.preview_axis is None
+
+    fx.preview_axis = (np.array([0.0, 0.0]), np.array([0.0, 1.0]))
+    assert fx.undo() is True
+    assert fx.preview_axis is None
+
+
+def test_save_after_symmetry_preview_has_no_axis_entities(tmp_path):
+    pts = _damaged_house()
+    fx = _fixer(tmp_path, [('CUT', pts)])
+    fx.fix_symmetry((10.0, 15.0), preview=True)
+    out = tmp_path / 'out.dxf'
+
+    fx.save(str(out))
+
+    text = out.read_text(encoding='utf-8', errors='ignore').upper()
+    assert 'AXIS' not in text
+    _prefix, ents = FX.read_dxf(str(out))
+    assert [e['layer'] for e in ents] == ['CUT']
+    assert len(ents) == len(fx.ents)
+
+
 def test_fix_symmetry_applies_undoes_and_replays(tmp_path):
     pts = _damaged_house()
     fx = _fixer(tmp_path, [('CUT', pts)])
