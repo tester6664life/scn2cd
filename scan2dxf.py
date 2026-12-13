@@ -256,31 +256,51 @@ def convert(scan, outdir, name=None, ruler_mm=100.0, kerf=0.0, t_lo=None, t_hi=N
         else: os.environ.pop('T_HI', None)
         if mode == 'auto':
             lines_err = None; mode_ = None
+            line_pkl = work + '/A_lines.pkl'
+            big = 0.0; line_ok = False
             try:
                 stage_a(run); mode_ = 'lines'
+                shutil.copy(work + '/A.pkl', line_pkl)      # silhouette_A overwrites A.pkl; keep the line result for a fallback
                 # a real template has at least one large part; wood texture / shadows give only tiny specks (all < ~110 mm2)
-                with open(work + '/A.pkl', 'rb') as f_:
-                    big_ = max([f_['area'] for f_ in pickle.load(f_)['faces']] or [0.0])
-                if big_ < MIN_PART_MM2: lines_err = 'only tiny regions found (largest %.0f mm2)' % big_
+                with open(line_pkl, 'rb') as f_:
+                    big = max([f_['area'] for f_ in pickle.load(f_)['faces']] or [0.0])
+                line_ok = True
+                if big < MIN_PART_MM2: lines_err = 'only tiny regions found (largest %.0f mm2)' % big
             except SystemExit as e_:
                 lines_err = str(e_)
             if lines_err is not None:
                 print('line mode failed (%s) -> trying silhouette mode' % lines_err)
-                try: stage_a(silhouette_A); mode_ = 'silhouette'
+                try:
+                    stage_a(silhouette_A); mode_ = 'silhouette'
+                    if line_ok:
+                        # an empty or smaller silhouette is not an improvement: keep the line result
+                        try:
+                            with open(work + '/A.pkl', 'rb') as f_:
+                                sfaces = pickle.load(f_)['faces']
+                            sil_big = max([f_['area'] for f_ in sfaces] or [0.0])
+                        except (OSError, EOFError, KeyError, TypeError, pickle.UnpicklingError):
+                            sfaces, sil_big = [], 0.0
+                        if not len(sfaces) or sil_big < big:
+                            shutil.copy(line_pkl, work + '/A.pkl'); mode_ = 'lines'
+                            print('silhouette result is empty/worse (%d faces, largest %.0f mm2) -> keeping line mode'
+                                  % (len(sfaces), sil_big))
                 except SystemExit:
                     if mode_ != 'lines': raise      # lines mode did not work either: report the error
+                    if line_ok: shutil.copy(line_pkl, work + '/A.pkl')
         else:
             mode_ = mode
             if mode_ == 'lines': stage_a(run)
             if mode_ == 'silhouette': stage_a(silhouette_A)
         LAST_MODE = mode_
         rep = []   # stage A diagnostics are printed but stay out of the report, exactly as before
+        dxf_work = os.path.join(work, name + '.dxf')
         try:
             main(scan, work, name, kerf, SX=sx, SY=sy)
         except Exception as e_:
-            if not os.path.isfile(os.path.join(work, name + '.dxf')): raise
+            # a 0-byte DXF is not a result: only keep a DXF that was actually written
+            if not os.path.exists(dxf_work) or os.path.getsize(dxf_work) == 0: raise
             say('overlay step failed, keeping the DXF: %s' % e_)
-        shutil.copy(os.path.join(work, name + '.dxf'), os.path.join(outdir, name + '.dxf'))
+        shutil.copy(dxf_work, os.path.join(outdir, name + '.dxf'))
         if overlay:
             try: shutil.copy(os.path.join(work, name + '_overlay.png'), os.path.join(outdir, name + '_overlay.png'))
             except Exception as e_: say('overlay not copied: %s' % e_)

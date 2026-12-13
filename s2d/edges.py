@@ -492,9 +492,50 @@ def tan_ok(A_, B_):
     return abs(turn(tg(A_["pts"], True), tg(B_["pts"], False))) < 15
 
 
-def make_curve(B_, sgn, OFF, d_in=None, d_out=None):
-    """Smooth a curve run with a cubic spline and shift it by the outward offset OFF."""
-    P = B_["pts"]
+def is_inside(pt, poly):
+    """Even-odd point-in-polygon test (same rule as the contour editor)."""
+    x, y = float(pt[0]), float(pt[1])
+    xs, ys = poly[:, 0], poly[:, 1]
+    x2, y2 = np.roll(xs, -1), np.roll(ys, -1)
+    cond = (ys > y) != (y2 > y)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        xi = xs + (y - ys) * (x2 - xs) / (y2 - ys)
+    return bool(np.count_nonzero(cond & (x < xi)) % 2)
+
+
+def _outward_sign(xy, sgn, poly):
+    """Sign making ``[ty, -tx] * sgn`` point away from the measured contour.
+
+    One probe at 0.4 mm can jump across a thin horn (<0.8 mm) and read the far wall,
+    so sample three points along the curve and start with a shorter offset.
+    """
+    if poly is None or len(poly) < 3 or len(xy) < 3:
+        return sgn
+    tg = np.gradient(xy, axis=0)
+    tg /= np.maximum(np.hypot(*tg.T), 1e-9)[:, None]
+    nrm = np.c_[tg[:, 1], -tg[:, 0]] * sgn
+    idx = [int(round(f * (len(xy) - 1))) for f in (0.25, 0.5, 0.75)]
+    for off in (0.15, 0.35):
+        votes = [is_inside(xy[i] + nrm[i] * off, poly) for i in idx]
+        if not any(votes):
+            return sgn
+        if all(votes):
+            return -sgn
+    return sgn if votes.count(False) >= votes.count(True) else -sgn
+
+
+def make_curve(B_, sgn, OFF, d_in=None, d_out=None, poly=None, min_unique=4):
+    """Smooth a curve run with a cubic spline and shift it by the outward offset OFF.
+
+    ``poly`` (the measured face contour in mm) lets the offset orient itself by probing,
+    which keeps thin horns correct where the polygon winding alone is unreliable.
+    """
+    P = np.asarray(B_["pts"], float).reshape(-1, 2)
+    if len(P) > 1:
+        # splprep rejects repeated points; drop consecutive duplicates first
+        P = P[np.r_[True, np.hypot(*np.diff(P, axis=0).T) > 1e-6]]
+    if len(P) < min_unique:
+        return None
     sl = np.r_[0, np.cumsum(np.hypot(*np.diff(P, axis=0).T))]
     Lc = sl[-1]
     tt = np.arange(0, Lc, 0.15)
@@ -533,7 +574,7 @@ def make_curve(B_, sgn, OFF, d_in=None, d_out=None):
     if abs(OFF) > 1e-6 and len(xy) > 2:
         tg = np.gradient(xy, axis=0)
         tg /= np.maximum(np.hypot(*tg.T), 1e-9)[:, None]
-        xy = xy + OFF * np.c_[tg[:, 1], -tg[:, 0]] * sgn
+        xy = xy + OFF * np.c_[tg[:, 1], -tg[:, 0]] * _outward_sign(xy, sgn, poly)
     return xy
 
 
