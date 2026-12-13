@@ -3,7 +3,8 @@
 `scn2cd` turns a 600 dpi flatbed scan of a laser-cut plywood template into a millimetre-accurate
 AutoCAD R12 DXF plus an overlay PNG.
 
-- `scan2dxf.py` — engine: stage A (raster → faces), stage B (geometry → DXF), CLI.
+- `scan2dxf.py` — engine: stage B (geometry → DXF), CLI, stage A re-exports.
+- `s2d/stage_a.py` — stage A: calibration, line mask, skeleton, gap bridging, faces (`A.pkl`).
 - `scan2dxf_fix.py` — headless editor (`Fixer`) reading DXF + `.s2d`; `scan2dxf_app.py` — tkinter window.
 
 ```
@@ -12,14 +13,16 @@ scan2dxf_app.process_one ─► scan2dxf.convert ─► run()/silhouette_A() (st
 scan2dxf_app.open_editor ─► scan2dxf_fix.Fixer(dxf, s2d) ─► save(dxf)
 ```
 
-## Stage A (`run`, 193–518)
+## Stage A (`s2d/stage_a.py`: `run`, `silhouette_A`)
 
 `find_crosses` finds the two 100 mm crosses in the top 600 px; `SC = |b-a| / ruler_mm` px/mm. `sheet_box`
 guesses the sheet from wood-grey pixels; `line_mask` thresholds a local-background minus image and closes
 axis-parallel tab gaps (recorded in `FILL`); `skeletonize`, spur removal and gap bridging give `bridged`,
 and faces are the complement's components. `A.pkl` holds the scale, crosses, skeleton, labels and faces.
+`run` and `silhouette_A` take an optional `say` callback (default `print`) and `line_mask` an optional
+`fills` list, so `convert()` can route diagnostics through `say()` while the report stays stage-B only.
 
-## Stage B: `main()` (569–1656)
+## Stage B: `main()`
 
 ### Frame and offset
 `main` reloads the scan, rebuilds one pixel contour `pxc[id]` per face (adding `Y0` back), and measures
@@ -89,7 +92,7 @@ Contours use the DXF mm frame. `Fixer.to_bg` maps back with `0.5 * (([x/SX, -y/S
 half-resolution pixels. `convert()` calls `main(scan, work, name, kerf)`, so `SX = SY = 1.0` in every CLI/GUI
 file; only a direct `main(..., SX=..., SY=...)` differs. `Fixer.scale()` edits `SX`/`SY`/`OFF` in memory only.
 
-## `silhouette_A()` and `convert()`
+## `silhouette_A()` (in `s2d/stage_a.py`) and `convert()`
 
 Silhouette mode is for parts pushed out of the template: no burnt line, the part is the object.
 `find_crosses_any` finds two cross-like blobs anywhere (expected 2362 px, i.e. 100 mm at 600 dpi). A scan is
@@ -99,7 +102,8 @@ along normals (±14 px coloured, ±50 px grey), the strongest negative gradient 
 and filled into `lab`; `bridged` is the mask boundary and `A.pkl` gets `mode='silhouette'`; lines mode instead
 takes faces from the burnt-line skeleton.
 
-`convert()` resets `rep` at entry and sets `LAST_MODE` after stage A, before `main()`. `MIN_PART_MM2 = 600.0`
+`convert()` resets `rep` at entry, clears it again after stage A so stage-A diagnostics never reach the
+report, and sets `LAST_MODE` after stage A, before `main()`. `MIN_PART_MM2 = 600.0`
 is read but never mutated or reset, so external changes persist. In `auto` mode line mode is rejected when
 its largest stage-A face is <600 mm², then silhouette is tried; if silhouette fails but line mode worked,
 the line result is kept.
