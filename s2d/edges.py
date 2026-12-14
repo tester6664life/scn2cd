@@ -27,6 +27,9 @@ from s2d.geom import (
 
 EPS = 0.30
 
+# only near-axis edges may set the sheet shear; wider bevels are real part geometry
+FRAME_ANGLE_TOL_DEG = 2.5
+
 
 def is_stop_ledge(off, plen):
     """True for a real stop ledge (a deliberate lateral step), not a residual 0.2 mm tracing offset."""
@@ -45,7 +48,7 @@ def extract_pixel_contours(lab, faces0, Y0):
     return pxc
 
 
-def measure_frame(pxc, a0, SC, say=None):
+def measure_frame(pxc, a0, SC, say=None, tol_deg=FRAME_ANGLE_TOL_DEG):
     """Weighted horizontal/vertical axis angles of the traced contours (degrees)."""
     log = print if say is None else say
     Hh = []
@@ -58,9 +61,9 @@ def measure_frame(pxc, a0, SC, say=None):
             if L < 15 * SC:
                 continue
             ang = math.degrees(math.atan2(v[1], v[0])) % 180
-            if min(ang, 180 - ang) < 2.5:
+            if min(ang, 180 - ang) < tol_deg:
                 Hh.append((ang if ang < 90 else ang - 180, L))
-            elif abs(ang - 90) < 2.5:
+            elif abs(ang - 90) < tol_deg:
                 Vv.append((ang - 90, L))
     ah = wmed([x[0] for x in Hh], [x[1] for x in Hh]) if Hh else a0
     av = wmed([x[0] for x in Vv], [x[1] for x in Vv]) if Vv else a0

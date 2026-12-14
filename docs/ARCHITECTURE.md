@@ -8,14 +8,14 @@ testable on headless Linux: no module below `scan2dxf_app.py` imports tkinter or
 
 | module | lines | responsibility |
 | --- | --- | --- |
-| `scan2dxf.py` | 329 | pipeline orchestrator: `convert()`, `main()`, CLI; re-exports the public names |
+| `scan2dxf.py` | 338 | pipeline orchestrator: `convert()`, `main()`, CLI; re-exports the public names |
 | `s2d/geom.py` | 319 | pure geometry: TLS, weighted medians, arcs, jog/sliver/step cleanup |
 | `s2d/dxf_io.py` | 111 | grayscale/Cyrillic-safe image I/O, R12 DXF writer, `.s2d`, overlay |
 | `s2d/crosses_and_edge.py` | 157 | calibration crosses, sheet box, burnt-line `inner_edge_offset()` |
 | `s2d/stage_a.py` | 842 | stage A: `run()`, `silhouette_A()`, mask, skeleton, gap bridging, faces (`A.pkl`) |
 | `s2d/holes_tabs.py` | 161 | `extract_holes()`, `extract_tabs()`, `verify_faces()` |
-| `s2d/edges.py` | 1143 | frame/shear measurement, `fit_edge`, `fit_face_pieces`, `make_curve` |
-| `s2d/regularize.py` | 858 | axis clusters, nodes, contour assembly, symmetry, sliver cleanup |
+| `s2d/edges.py` | 1146 | frame/shear measurement, `fit_edge`, `fit_face_pieces`, `make_curve` |
+| `s2d/regularize.py` | 890 | axis clusters, nodes, contour assembly, symmetry, sliver cleanup |
 
 ```
 scan2dxf_app.process_one ─► scan2dxf.convert ─► run()/silhouette_A() (stage A → A.pkl) ─► main()
@@ -66,13 +66,15 @@ Without a polygon the legacy winding sign is used unchanged.
 ### Regularisation, nodes, polygon
 
 Axis edges are clustered per face within `CLTOL=0.25 mm` and solved by weighted least squares. Opposite
-walls 3.3–4.4 mm apart are slots; the most common width (±0.1 mm) becomes `WSLOT` and matching pairs get
-weight 100 so equal widths become exact. Collinear items merge; short pieces between edges meeting at
-65–115° collapse to sharp corners. Nodes are intersections (`inter`) or projections/extended curve
-tangents (`proj`, `ext_s`/`ext_e`), with curves blended into nodes by `exp(-s/1.5)`. The contour is
-simplified at `SIMP=0.15 mm` (env-tunable) while raw pieces are kept; `TOOTH` and `FID` default off.
-Mirror symmetry searches ±5 mm in 0.05 mm steps and accepts only near-perfect matches (≥85 %, score <0.4,
-p95 <1.0 mm, few far points).
+walls 3.2–4.8 mm apart are slot candidates; the most common width (±0.1 mm) becomes `WSLOT` and matching
+pairs get weight 100 so equal widths become exact. With `is_inside` supplied by `main` (mm → px
+`pointPolygonTest >= 0`), a candidate pair is accepted only when the midpoint between its walls is
+outside the body, so a narrow solid tenon or bridge is not forced to the slot width. Collinear items
+merge; short pieces between edges meeting at 65–115° collapse to sharp corners. Nodes are intersections
+(`inter`) or projections/extended curve tangents (`proj`, `ext_s`/`ext_e`), with curves blended into nodes
+by `exp(-s/1.5)`. The contour is simplified at `SIMP=0.15 mm` (env-tunable) while raw pieces are kept;
+`TOOTH` and `FID` default off. Mirror symmetry searches ±5 mm in 0.05 mm steps and accepts only
+near-perfect matches (≥85 %, score <0.4, p95 <1.0 mm, few far points).
 
 ### Holes, tabs, DXF, artefacts
 
@@ -148,9 +150,12 @@ Stage-A failures surface as `SystemExit`; `explain_error()` maps them to Russian
 
 ## Known limitations / future notes
 
-- `WSLOT` pairing only checks that the two candidate edges face opposite directions (`A.d @ C.d < 0`).
-  It can pair a wall with the body side across a slot-like gap, so the equal-width solve may pull a wall.
-- `measure_frame` only accepts segments within ±2.5° of an axis (a 5° window). A scan skewed more than
-  that contributes no correction for that axis and falls back to the cross angle `a0`.
+- `WSLOT` pairing requires the two candidate edges to face opposite directions (`A.d @ C.d < 0`) **and**
+  the midpoint between them to be empty (`not is_inside(mid)`). The midpoint is the overlap centre along
+  the walls and halfway between their coordinates; solid tenons, ribs and narrow bridges are therefore
+  left at their measured width instead of being pulled to `WSLOT`.
+- `measure_frame` only accepts segments within `±2.5°` of an axis (`FRAME_ANGLE_TOL_DEG = 2.5`; the
+  optional `tol_deg` argument overrides it). A scan skewed more than that contributes no correction for
+  that axis and falls back to the cross angle `a0`; steeper bevels stay part geometry.
 - `HOLES` are always axis-aligned rectangles built from brightness profiles (≤1200 px per side), so
-  round or rotated windows become boxes.
+  round or rotated windows become boxes. This stays an intentional design choice.

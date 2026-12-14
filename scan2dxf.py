@@ -77,6 +77,7 @@ from s2d.holes_tabs import (
 )
 from s2d.edges import (
     EPS,
+    FRAME_ANGLE_TOL_DEG,
     axis_rescue,
     extract_pixel_contours,
     find_ledge,
@@ -164,6 +165,7 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
     # ---------- per-face edges ----------
     faces = []
     KEPT_T = set()
+    is_inside = {}
     for f in [q for q in faces0 if q['area'] > 100]:
         C = to_mm(pxc[f['id']])
         piece = fit_face_pieces(f['id'], C, OFF, say=say, kept_t=KEPT_T)
@@ -172,9 +174,16 @@ def main(img, out, prefix='template', KERF=0.0, SX=1.0, SY=1.0):
         say('face %d: DP vertices %d, items %d (S %d, C %d, axis-fitted %d)' % (
             f['id'], piece['n'], len(items), sum(i['t'] == 'S' for i in items),
             sum(i['t'] == 'C' for i in items), sum(i.get('axis') is not None for i in items)))
+        poly_px = pxc[f['id']].astype(np.float32)
+
+        def face_inside(P, _poly=poly_px):
+            q = to_px(np.atleast_2d(P))[0]
+            return cv2.pointPolygonTest(_poly, (float(q[0]), float(q[1])), False) >= 0
+
+        is_inside[f['id']] = face_inside
 
     # ---------- regularisation: axis clusters, nodes, symmetry, slivers ----------
-    regularize_face(faces, OFF, KEPT_T, say=say)
+    regularize_face(faces, OFF, KEPT_T, say=say, is_inside=is_inside)
 
     # ---------- holes: smooth, texture-free regions inside parts (through windows) ----------
     holes = extract_holes(g, SC, faces, pxc, to_mm, say=say)
