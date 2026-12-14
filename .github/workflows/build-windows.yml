@@ -1,0 +1,62 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - '.github/workflows/build-windows.yml'
+      - 'packaging/**'
+      - 'requirements.txt'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+      - name: Build with PyInstaller
+        run: pyinstaller --noconfirm packaging/scn2cd.spec
+      - name: Copy docs into the bundle
+        shell: pwsh
+        run: |
+          Copy-Item -LiteralPath 'ИНСТРУКЦИЯ.txt' -Destination 'dist\scn2cd\'
+          Copy-Item -LiteralPath 'README.md' -Destination 'dist\scn2cd\'
+      - name: Smoke-test scn2cd.exe
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'exe_ok.txt'
+          $p = Start-Process -FilePath 'dist\scn2cd\scn2cd.exe' `
+            -ArgumentList @('--check-imports', '--check-imports-out', $out) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "scn2cd.exe --check-imports exited with code $($p.ExitCode)" }
+          if (-not (Test-Path -LiteralPath $out)) { throw "Self-check file $out was not created" }
+          $text = (Get-Content -LiteralPath $out -Raw).Trim()
+          if ($text -ne 'OK') { throw "Self-check file contains '$text', expected 'OK'" }
+          Write-Host 'scn2cd.exe self-check OK'
+      - name: Compress bundle
+        shell: pwsh
+        run: Compress-Archive -Path 'dist\scn2cd\*' -DestinationPath 'scn2cd-windows-x64.zip'
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: scn2cd-windows-x64
+          path: scn2cd-windows-x64.zip
+          if-no-files-found: error
+      - name: Attach ZIP to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: scn2cd-windows-x64.zip

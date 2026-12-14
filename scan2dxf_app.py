@@ -9,10 +9,21 @@
 """
 import os, sys, re, json, math, io, traceback, threading, queue, contextlib, subprocess, base64, tempfile, shutil
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-if APP_DIR not in sys.path: sys.path.insert(0, APP_DIR)
 
-SETTINGS_FILE = os.path.join(os.path.expanduser('~'), '.scan2dxf_settings.json')
+def app_base_dir():
+    """Папка приложения: рядом с .exe в собранной версии (PyInstaller), иначе папка скрипта."""
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+APP_DIR = app_base_dir()
+# В сборке PyInstaller модули лежат во внутренней папке, а .exe — уровнем выше; нужны оба пути.
+for _path in (APP_DIR, os.path.dirname(os.path.abspath(__file__))):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+SETTINGS_FILE = os.path.join(APP_DIR, '.scan2dxf_settings.json')
 IMG_EXT = ('.png', '.tif', '.tiff', '.jpg', '.jpeg', '.bmp')
 STD_DPI = (150, 200, 300, 400, 600, 1200)
 
@@ -67,10 +78,13 @@ def _valid_bool(value, default=True):
 def load_settings():
     d = {'ruler_mm': '100', 'mode': 'auto', 'outdir': '', 'last_dir': '', 'scanner_sx': 1.0, 'scanner_sy': 1.0,
          'allow_dpi_fallback': True, 'fallback_dpi_mode': 'auto'}
-    try:
-        with open(SETTINGS_FILE, encoding='utf-8') as f: d.update(json.load(f))
-    except Exception:
-        pass
+    # Старое место настроек (~/.scan2dxf_settings.json) читаем как резерв, чтобы калибровки не потерялись.
+    for path in (SETTINGS_FILE, os.path.join(os.path.expanduser('~'), '.scan2dxf_settings.json')):
+        try:
+            with open(path, encoding='utf-8') as f: d.update(json.load(f))
+            break
+        except Exception:
+            pass
     d['scanner_sx'] = _valid_scale(d.get('scanner_sx'))
     d['scanner_sy'] = _valid_scale(d.get('scanner_sy'))
     d['allow_dpi_fallback'] = _valid_bool(d.get('allow_dpi_fallback'))
@@ -1339,8 +1353,60 @@ def open_editor(master, result, on_calibration_saved=None):
                                             apply=apply_preview, cancel=cancel, measure=start_measure, calibration=start_calibration, mode_var=mode_var, two_var=two_var, now_var=now_var, key=on_key,
                                             toggle_bg=toggle_bg, update_dims=update_dims, ruler_click=ruler_click))
 
+
+CHECK_IMPORT_MODULES = (
+    'scan2dxf', 'scan2dxf_fix',
+    's2d.geom', 's2d.dxf_io', 's2d.crosses_and_edge', 's2d.stage_a', 's2d.holes_tabs', 's2d.edges', 's2d.regularize',
+    'numpy', 'cv2', 'scipy.interpolate', 'scipy.spatial', 'skimage.morphology', 'skimage.filters',
+)
+
+
+def check_imports(include_tk=True):
+    """Импортировать модули программы; вернуть список проблем (пустой список — всё в порядке).
+
+    tkinter импортируется только по запросу, чтобы сама проверка работала и без Tk.
+    """
+    import importlib
+    names = CHECK_IMPORT_MODULES + (('tkinter',) if include_tk else ())
+    problems = []
+    for name in names:
+        try:
+            importlib.import_module(name)
+        except Exception as exc:
+            problems.append('%s: %s' % (name, exc))
+    return problems
+
+
+def _arg_value(argv, flag):
+    """Значение, идущее сразу после флага; None, если флага нет или значение пустое."""
+    if flag not in argv:
+        return None
+    index = argv.index(flag) + 1
+    return argv[index] if index < len(argv) else None
+
+
+def run_check_imports(argv):
+    """Самопроверка сборки: код 0 и файл «OK» для --check-imports-out, иначе код 1."""
+    problems = check_imports()
+    if problems:
+        print('Ошибка самопроверки:\n' + '\n'.join(problems))
+        return 1
+    out_path = _arg_value(argv, '--check-imports-out')
+    if out_path:
+        try:
+            with open(out_path, 'w', encoding='utf-8') as f:
+                f.write('OK\n')
+        except OSError as exc:
+            print('Не удалось записать файл самопроверки %s: %s' % (out_path, exc))
+            return 1
+    print('OK')
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if '--check-imports' in argv:
+        return run_check_imports(argv)
     try:
         import numpy, cv2, scipy, skimage  # noqa: F401
     except ImportError as e:
