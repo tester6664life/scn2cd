@@ -83,11 +83,39 @@ def simplify_contour(P, kc, kp, simp, csimp):
     return cv2.approxPolyDP(P.astype(np.float32).reshape(-1, 1, 2), eps, True).reshape(-1, 2).astype(float)
 
 
-def cluster_axis_edges(faces, say=None):
-    """Cluster axis-parallel edges within CLTOL, solve each coordinate, and find WSLOT."""
+def _face_inside_test(is_inside, fc):
+    """Resolve the point test for one face: ``is_inside`` is one callable or a mapping by face id."""
+    if is_inside is None:
+        return None
+    if isinstance(is_inside, dict):
+        return is_inside.get(fc.get('id'))
+    return is_inside
+
+
+def _slot_midpoint(A_, C_, ax, cl_a, cl_c):
+    """Point between two opposing walls: overlap midpoint along the walls, halfway across."""
+    k = 0 if ax == 'H' else 1
+    a0, a1 = float(np.min(A_['pts'][:, k])), float(np.max(A_['pts'][:, k]))
+    c0, c1 = float(np.min(C_['pts'][:, k])), float(np.max(C_['pts'][:, k]))
+    lo, hi = max(a0, c0), min(a1, c1)
+    if hi < lo:
+        lo, hi = min(a1, c1), max(a0, c0)
+    along = 0.5 * (lo + hi)
+    across = 0.5 * (cl_a['m'] + cl_c['m'])
+    return np.array([along, across]) if ax == 'H' else np.array([across, along])
+
+
+def cluster_axis_edges(faces, say=None, is_inside=None):
+    """Cluster axis-parallel edges within CLTOL, solve each coordinate, and find WSLOT.
+
+    When ``is_inside`` is given (a point test per face, or a mapping face id -> test), a
+    slot pair is accepted only if the midpoint between its walls is outside the plywood
+    body, so a narrow solid tenon is not mistaken for an empty slot.
+    """
     log = print if say is None else say
     allw = []
     for fc in faces:
+        inside = _face_inside_test(is_inside, fc)
         for ax in 'HV':
             E = [i for i in fc['items'] if i['t'] == 'S' and i.get('axis') == ax]
             E.sort(key=lambda i: i['coord'])
@@ -114,6 +142,10 @@ def cluster_axis_edges(faces, say=None):
                 ax = A_['axis']
                 w = abs(fc['cl'][ax][C_['cid']]['m'] - fc['cl'][ax][A_['cid']]['m'])
                 if is_slot_width(w):
+                    if inside is not None:
+                        mid = _slot_midpoint(A_, C_, ax, fc['cl'][ax][A_['cid']], fc['cl'][ax][C_['cid']])
+                        if inside(mid):
+                            continue
                     fc['slots'].append((ax, A_['cid'], C_['cid'], w))
                     allw.append(w)
     allw = np.array(allw)
@@ -847,10 +879,10 @@ def clean_contours(faces, say=None):
             log('face %d: %d needle/sliver(s) removed' % (fc['id'], ns))
 
 
-def regularize_face(faces, OFF, KEPT_T, say=None):
+def regularize_face(faces, OFF, KEPT_T, say=None, is_inside=None):
     """Run the full Stage-B regularisation pipeline over fitted faces."""
     log = print if say is None else say
-    wslot = cluster_axis_edges(faces, say=log)
+    wslot = cluster_axis_edges(faces, say=log, is_inside=is_inside)
     merge_collinear_and_corners(faces, say=log)
     build_nodes_and_contour(faces, OFF, say=log)
     symmetrize_contour(faces, KEPT_T, say=log)
