@@ -20,3 +20,6 @@ Desktop.ini
 # Logs and local artefacts
 *.log
 DXF/
+
+# Локальные настройки приложения
+.scan2dxf_settings.json
